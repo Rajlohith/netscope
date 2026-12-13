@@ -149,7 +149,7 @@ else
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     flunk "Local port $port is in use; cannot check Grafana (free it and retry)"
   else
-    kubectl port-forward -n "$MONITORING_NAMESPACE" "svc/$svc" "$port:80" >/dev/null 2>&1 &
+    kubectl port-forward --address 127.0.0.1 -n "$MONITORING_NAMESPACE" "svc/$svc" "$port:80" >/dev/null 2>&1 &
     pf_pid=$!
     trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
     for _ in $(seq 1 20); do curl -fsS "http://127.0.0.1:$port/api/health" >/dev/null 2>&1 && break; sleep 1; done
@@ -179,6 +179,8 @@ else
       via="$(gcurl "/api/datasources/proxy/uid/prometheus/api/v1/query?query=$gq" || true)"
       [[ "$(jq -r '.status // empty' <<<"$via" 2>/dev/null)" == "success" ]] && pass "Query through Grafana's datasource proxy succeeded" || flunk "Query through Grafana failed: ${via:-no answer}"
     fi
+    log "== Grafana anonymous Viewer access and admin login =="
+    check_grafana_anonymous "http://127.0.0.1:$port" || failures=$((failures + 1))
     kill "$pf_pid" 2>/dev/null || true
   fi
 fi

@@ -123,6 +123,23 @@ grafana:
     limits:
       memory: 384Mi
 
+  # Anonymous access (Phase 3). The demo opens the dashboard URL directly in a
+  # browser without a login prompt, so anonymous visitors get the Viewer role
+  # and nothing more: they can look at dashboards but cannot edit, create or
+  # administer anything. The admin account and the login form stay enabled, and
+  # Grafana is still reachable only through a 127.0.0.1 port-forward (the
+  # Service is ClusterIP; there is no NodePort and no Ingress).
+  grafana.ini:
+    auth.anonymous:
+      enabled: true
+      org_name: Main Org.
+      org_role: Viewer
+      hide_version: true
+    auth:
+      disable_login_form: false
+    users:
+      viewers_can_edit: false
+
   # Provisioning. Both are the chart's supported sidecar mechanism:
   #  * datasource: the chart provisions a Prometheus datasource with the fixed
   #    uid "prometheus" (the uid used by the dashboard JSON).

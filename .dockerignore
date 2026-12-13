@@ -43,3 +43,8 @@ npm-debug.log*
 # Monitoring stack (not part of the application image)
 monitoring/
 grafana-admin*.env
+
+# Demo tooling (not part of the application image)
+demo/
+.demo-runtime/
+load-testing/

@@ -23,6 +23,6 @@ if [[ "${1:-}" == "--show" ]]; then
 fi
 
 port="${GRAFANA_LOCAL_PORT:-3000}"
-log "Grafana: http://localhost:$port   (user: admin; password: run with --show)"
+log "Grafana (127.0.0.1 only): http://localhost:$port   (dashboard opens without login; admin password: run with --show)"
 log "Dashboard: NetScope Kubernetes Autoscaling.  Press Ctrl+C to stop."
-exec kubectl port-forward -n "$MONITORING_NAMESPACE" "svc/$svc" "$port:80"
+exec kubectl port-forward --address 127.0.0.1 -n "$MONITORING_NAMESPACE" "svc/$svc" "$port:80"

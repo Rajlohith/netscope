@@ -37,3 +37,6 @@ node_modules/
 monitoring/.secrets/
 grafana-admin*.env
 *.secret
+
+# Demo control panel runtime files (logs, Locust progress, saved HPA settings)
+.demo-runtime/

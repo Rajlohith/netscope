@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetScope Demo Control Panel</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>NetScope autoscaling demo</h1>
+      <p class="sub">Configure the load, watch the HPA scale the web pods up and back down.</p>
+    </div>
+    <div id="status-badge" class="badge idle" role="status" aria-live="polite">Idle</div>
+  </header>
+
+  <div id="error-banner" class="banner error" role="alert" hidden></div>
+  <div id="closing-banner" class="banner info" hidden></div>
+  <div id="offline-banner" class="banner error" hidden>The control panel server is not reachable. Is demo.sh still running?</div>
+
+  <main>
+    <section class="card" aria-labelledby="cfg-h">
+      <h2 id="cfg-h">Test configuration</h2>
+      <div class="presets" role="group" aria-label="Presets">
+        <button type="button" class="ghost" data-preset="light">Light</button>
+        <button type="button" class="ghost" data-preset="normal">Normal</button>
+        <button type="button" class="ghost" data-preset="heavy">Heavy</button>
+      </div>
+      <div id="sliders"></div>
+      <p class="summary"><strong>Selected:</strong> <span id="selected-config">-</span></p>
+      <div class="buttons">
+        <button type="button" id="btn-start" class="primary">Start Demo</button>
+        <button type="button" id="btn-stop" class="danger" disabled>Stop Load Test</button>
+        <button type="button" id="btn-reset" class="ghost">Restore Default Settings</button>
+      </div>
+      <p id="status-message" class="message"></p>
+    </section>
+
+    <section class="card" aria-labelledby="live-h">
+      <h2 id="live-h">Live status</h2>
+      <div class="grid">
+        <div class="metric"><span>Current simulated users</span><b id="m-users">0</b></div>
+        <div class="metric"><span>Requests per second</span><b id="m-rps">0</b></div>
+        <div class="metric"><span>Total requests</span><b id="m-total">0</b></div>
+        <div class="metric"><span>Failed requests</span><b id="m-failed">0</b></div>
+        <div class="metric"><span>Test elapsed time</span><b id="m-elapsed">0:00</b></div>
+        <div class="metric"><span>Current HPA replicas</span><b id="m-hpa">-</b><small id="m-hpa-sub"></small></div>
+        <div class="metric"><span>Available web pods</span><b id="m-pods">-</b></div>
+        <div class="metric"><span>Average CPU / target</span><b id="m-cpu">-</b></div>
+        <div class="metric wide"><span>Demo execution status</span><b id="m-status">Idle</b><small id="m-phase"></small></div>
+      </div>
+      <div class="bar" aria-hidden="true"><div id="progress"></div></div>
+      <p class="links">
+        <a id="link-grafana" target="_blank" rel="noopener">Grafana dashboard</a> ·
+        <a id="link-netscope" target="_blank" rel="noopener">NetScope</a>
+      </p>
+    </section>
+
+    <section class="card wide" id="results-card" hidden aria-labelledby="res-h">
+      <h2 id="res-h">Results</h2>
+      <dl id="results"></dl>
+    </section>
+
+    <section class="card wide" aria-labelledby="log-h">
+      <h2 id="log-h">Activity</h2>
+      <ol id="events" class="events"></ol>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

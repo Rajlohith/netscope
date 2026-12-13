@@ -149,7 +149,7 @@ From the project root:
 ansible-playbook -i ansible/inventory.ini ansible/playbooks/deploy.yml
 ```
 
-`./demo.sh` works from any directory. A playbook started without the inventory now fails with a message instead of being skipped.
+`./demo.sh` (now the interactive autoscaling demo, see the main README) works from any directory. A playbook started without the inventory now fails with a message instead of being skipped.
 
 ### First-time deployment
 

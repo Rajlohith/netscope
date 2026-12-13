@@ -1,3 +1,64 @@
+# Phase 3 validation: interactive autoscaling demo
+
+Scope: new `demo/` (control panel, tests), rewritten root `demo.sh`, Grafana anonymous-Viewer setting in `monitoring/helm/kube-prometheus-stack-values.yaml`, Grafana checks in `monitoring/scripts/common.sh` and `verify.sh`, `--address 127.0.0.1` on the Grafana port-forwards, a progress reporter in `load-testing/locustfile.py`, `.gitignore`, `.dockerignore`, documentation. Unchanged (file-by-file diff against the uploaded Phase 2 ZIP): application and backend code, frontend, migrations, `k8s/` manifests (HPA still 1 to 5 replicas, 50% CPU), `ansible/` playbooks and inventory, the Grafana dashboard JSON (UID `netscope-autoscaling` and all queries), Compose, Dockerfile.
+
+**This has NOT been run on a real Minikube cluster.** The sandbox had no Minikube, Docker daemon, kubectl, browser or live Grafana/Prometheus. Everything below that says "fake" or "stub" used test doubles; it tests this project's logic, not Kubernetes behaviour.
+
+## Actually run (sandbox)
+
+| Check | How | Result |
+|---|---|---|
+| Shell syntax and lint | `bash -n` and ShellCheck 0.11 (`-S warning`) on `demo.sh`, all `monitoring/scripts/*.sh`, both test scripts | Pass |
+| Python syntax | `py_compile` on the panel, package, tests and `locustfile.py` (Python 3.12) | Pass |
+| JavaScript / HTML | `node --check` on `app.js`; test that every element id used by the JS exists in the HTML, tags balance, no external resources, no inline script or style (CSP-compatible) | Pass |
+| Browser UI in a DOM | jsdom drove the real page against the real panel server and fake cluster (`demo/tests/ui_check.mjs`): 5 sliders with the documented min/max/default, immediate value display, presets, Restore Default Settings, controls disabled while running, Start/Stop button states, live metrics, Completed state, results card, closing banner | 23 of 23 pass |
+| Slider boundaries and validation | `test_config.py`: every minimum, maximum and default accepted; one outside each boundary, zero, negatives and huge values rejected; booleans, floats, strings, null, lists, missing and unknown keys rejected; presets valid | Pass |
+| HTTP API | `test_server.py`: loopback-only bind, foreign `Host` rejected, POST needs `application/json` and a same-origin `Origin`, 400 with per-field messages, 413 oversize, 409 when busy or when stopping while idle, security headers, no path traversal | Pass |
+| Runner against a fake cluster | `test_runner.py` (16 tests): full run, HPA maximum respected, original HPA settings restored (including non-default originals), no `scale`, Deployment patch, apply or delete ever issued, Locust crash shown as an error and HPA restored, wrong kubectl context stops before any change, finite scale-down timeout (fails and still restores), wait for one-replica baseline, cancel while preparing, shutdown during load stops Locust and restores, recovery of settings left by a killed demo (and leaving them alone if someone else changed the HPA), failed restore reported | Pass |
+| Real Locust 2.48.0 | `real_locust_check.py`: panel started the real `locust` with the project's `locustfile.py` against a local dummy server: live users, requests per second and totals reached the panel; SIGINT stop was graceful; run completed | Pass |
+| Starting and stopping Locust | The above, plus the Ctrl+C and SIGTERM scenarios below (Locust process group gone, no orphans) | Pass |
+| `demo.sh` end to end with stubs | `e2e_demo_sh.sh` runs the real `demo.sh`, panel and runner with stub `kubectl`, `minikube`, `helm`, `docker`, `ansible`, `xdg-open`, a fake Grafana on port 3000 and a fake Locust. Scenarios: (A) full run, Stop pressed, `demo.sh` exits by itself with results, three tabs opened with the exact Grafana URL, port-forward invoked with `--address 127.0.0.1`, NodePort taken from the Service, Ansible run three times with `-i inventory.ini`, HPA settings restored, no leftover processes, no password in output or runtime files; (B) Ctrl+C (SIGINT to the process group) during load; (C) SIGTERM to `demo.sh` during load; (D) Grafana redirecting to login stops the demo with a clear message and cleans up; (E) failing `verify.sh` stops before the panel; (F) a second complete run | All pass |
+| Cleanup on Ctrl+C and failures | Scenarios B, C, D, E above: HPA restored, Locust, panel and port-forward gone | Pass |
+| HPA restore | Runner tests and scenarios A, B, C, F | Pass |
+| Grafana anonymous access logic | `test_grafana_check.sh` runs `check_grafana_anonymous` against a fake Grafana in three modes: Viewer (all checks pass), login redirect (fails), anonymous Editor (fails on `canEdit`, write and admin endpoints); wrong admin password fails | Pass |
+| Helm values | Pinned chart `kube-prometheus-stack-96.2.1` (downloaded from the chart's GitHub release) with Helm 4.3.3: `helm lint` passes and `helm template` renders `[auth.anonymous] enabled = true, org_role = Viewer`, `disable_login_form = false`, `viewers_can_edit = false` in Grafana's `grafana.ini`; the Grafana Service renders as `ClusterIP`; the render contains no Ingress | Pass |
+| Ansible | Ansible Core 2.21.7: `ansible-inventory` lists `localhost` in group `local`; `--syntax-check` of all three playbooks | Pass |
+| YAML / JSON | yamllint on the values file; dashboard JSON parses | Pass |
+| No manual scaling | A test greps all demo sources and `demo.sh` for `kubectl scale`; the fake cluster logs every kubectl call and the tests assert none is a scale, Deployment patch, apply or delete | Pass |
+
+Reproduce: `python3 -m unittest discover -s demo/tests` (34 tests), `demo/tests/test_grafana_check.sh`, `demo/tests/e2e_demo_sh.sh` (needs `jq`; takes a few minutes), `node demo/tests/ui_check.mjs <url>` (needs `jsdom`; see `demo/tests/ui_serve.py`).
+
+## Needs your Minikube cluster (not run)
+
+```bash
+minikube start && minikube addons enable metrics-server
+./demo.sh
+```
+
+Specifically unverified:
+
+- That the HPA really scales 1 to N to 1 under the Locust load through your NodePort, how long each step takes, and that the panel's Running / Scaling Up / Scaling Down states match what you see in Grafana. The fake cluster's scaling model is invented.
+- `kubectl patch` of the HPA with a JSON patch (`maxReplicas` and the CPU `averageUtilization`) and `kubectl get hpa/... deployment/... -o json` as used by the panel, against your kubectl version.
+- That `helm upgrade` with the new values restarts Grafana with anonymous Viewer access, and that Grafana 13.4.0 (chart 96.2.1) answers as the checks expect: HTTP 200 without redirect on the dashboard URL; `meta.canEdit` and `meta.canAdmin` false; 401/403 for an empty-body `POST /api/dashboards/db` and for `/api/admin/settings`; `/api/user` returning `isGrafanaAdmin: true` for admin. The fake Grafana encodes these assumptions; the real one may differ.
+- `monitoring/scripts/verify.sh` itself (unchanged except for the added anonymous check and the `--address` flag) against a live stack, as in Phase 2.
+- The `localhost` URL in a browser whose `localhost` resolves to `::1` first (the forward listens on IPv4 only; browsers fall back to IPv4).
+- Fedora 45 KDE specifics: `xdg-open` opening three tabs in your default browser, `ss` output format for the loopback check, SELinux, firewalld.
+- Idempotency of `demo.sh` against real Ansible (`changed=0` on repeat deploys), and the Ansible/`kubectl diff` behaviour that Phase 1 documents.
+- Memory and CPU use on your Minikube size with Locust, Prometheus and Grafana running together.
+- The 10-minute scale-down limit with your cluster's real timings (Kubernetes' default stabilisation window is 5 minutes).
+- The load test's failure rate: Phase 1 recorded about 21% failed requests with an unestablished cause. This work does not investigate it; the panel shows failures as Locust reports them.
+
+## Notes and behaviour to know
+
+- The panel waits for `desired == current == ready == 1` and never longer than 600 s. On timeout the run is marked Failed, the HPA settings are restored anyway, and the panel stays open for a retry.
+- After a successful run the panel closes after a grace period so the browser can show the results, and `demo.sh` then exits (0). Failed runs do not exit the script.
+- `Restore Default Settings` resets the sliders only. The *HPA's* original settings are restored automatically after every run.
+- `demo.sh` no longer needs `konsole`; the browser panel replaces the two watch terminals.
+- Anonymous Viewer access lets any local user of the machine view the dashboard while a port-forward runs. Nothing is reachable from other machines through this setup.
+- Test doubles live in `demo/tests/` (`fake_kubectl.py`, `fake_locust.py`, `fake_grafana.py`) and are included in the ZIP.
+
+---
+
 # Phase 2 fix: Prometheus readiness wait in `monitoring/scripts/install.sh`
 
 **Problem.** The loop ran up to 60 times with a 10 s `kubectl wait` plus a 5 s sleep (up to about 15 minutes), and if Prometheus never became Ready the script carried on, printed "next steps" and exited 0.

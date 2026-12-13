@@ -55,6 +55,7 @@ NetScope analyses **capture files that users upload** (PCAP and PCAPNG). It does
   - [Kubernetes scope and limits](#kubernetes-scope-and-limits)
 - [Ansible Automation](#ansible-automation)
 - [Monitoring (Prometheus and Grafana)](#monitoring-prometheus-and-grafana)
+- [Interactive Autoscaling Demo](#interactive-autoscaling-demo)
 - [Configuration Reference](#configuration-reference)
 - [API Reference](#api-reference)
 - [Testing and Validation](#testing-and-validation)
@@ -485,6 +486,8 @@ netscope/
 ├── k8s/                      # Kubernetes manifests and deployment guide (see k8s/README.md)
 ├── ansible/                  # Ansible playbooks that apply the manifests (see ansible/README.md)
 ├── monitoring/               # Prometheus and Grafana via Helm, dashboard and scripts (see monitoring/README.md)
+├── demo/                     # Demo Control Panel: local Python web server, UI, tests (see Interactive Autoscaling Demo)
+├── demo.sh                   # one-command autoscaling demo
 ├── load-testing/
 │   └── locustfile.py         # Locust script used for the autoscaling test
 ├── backend/
@@ -1004,7 +1007,7 @@ Things to know before using them:
 - Manifests are applied only when `kubectl diff` finds a difference, and a redeploy keeps the HPA's replica count.
 - No playbook deletes a PersistentVolumeClaim or any database storage. The only deletion is the migration Job.
 - The earlier version was run with Ansible Core 2.22.0, kubectl 1.37.2 and Minikube 1.38.1 on Fedora Linux; see [`VALIDATION.md`](VALIDATION.md) for the current one.
-- `./demo.sh` runs the three playbooks, exposes the web Service as a NodePort and runs the Locust test (needs `konsole` and `.venv-locust`).
+- `./demo.sh` runs the three playbooks, exposes the web Service as a NodePort, verifies monitoring and opens the interactive autoscaling demo (see [Interactive Autoscaling Demo](#interactive-autoscaling-demo)).
 
 ---
 
@@ -1023,7 +1026,39 @@ monitoring/scripts/upgrade.sh
 monitoring/scripts/remove.sh
 ```
 
-The Grafana password is generated with `openssl`, kept in a Kubernetes Secret and in a `0600` file under `~/.config/netscope-monitoring/`, and never stored in the repository. Full instructions, the panel-by-panel metric table and troubleshooting are in [`monitoring/README.md`](monitoring/README.md); what was and was not verified is in [`VALIDATION.md`](VALIDATION.md). The stack has not yet been run on a live cluster.
+The Grafana password is generated with `openssl`, kept in a Kubernetes Secret and in a `0600` file under `~/.config/netscope-monitoring/`, and never stored in the repository. Full instructions, the panel-by-panel metric table and troubleshooting are in [`monitoring/README.md`](monitoring/README.md); what was and was not verified is in [`VALIDATION.md`](VALIDATION.md). The stack has not yet been run on a live cluster. Grafana now also allows anonymous **Viewer** access (no login prompt) through a `127.0.0.1`-only port-forward; see [`monitoring/README.md`](monitoring/README.md).
+
+---
+
+## Interactive Autoscaling Demo
+
+`./demo.sh` is a one-command, browser-driven demonstration that NetScope's web tier scales with load. You pick the load in a small control panel, press **Start Demo**, and watch the Horizontal Pod Autoscaler (HPA) add pods in Grafana and then remove them.
+
+```bash
+./demo.sh
+```
+
+**One-time setup** (on Fedora or any Linux): Docker, Minikube (running, with `minikube addons enable metrics-server`), `kubectl`, Helm, Ansible, `jq`, `openssl`, `curl`, Python 3, the `netscope:local` image loaded into Minikube and the `netscope-secrets` Secret (see [Ansible Automation](#ansible-automation)), and Locust in its own environment:
+
+```bash
+python3 -m venv .venv-locust && .venv-locust/bin/pip install locust
+```
+
+**What `demo.sh` does, in order:** checks the tools, Minikube, the `minikube` kubectl context and Metrics Server; runs the Ansible playbooks with the explicit local inventory (`ansible/inventory.ini`); verifies the Phase 2 monitoring stack and installs or upgrades it only if the Helm release, the pinned chart version or Grafana's anonymous-Viewer setting is missing, then runs `monitoring/scripts/verify.sh`; makes the web Service a NodePort and reads the Minikube IP and NodePort at run time; starts the Grafana port-forward on `127.0.0.1:3000` and confirms the dashboard URL opens without a login redirect; starts the control panel on `http://127.0.0.1:8765`; opens three browser tabs (NetScope, the Grafana dashboard, the control panel). No further terminal commands are needed.
+
+**The control panel** has five sliders (simulated users 1 to 200, spawn rate 1 to 20 per second, duration 30 to 300 s, maximum web replicas 1 to 5, HPA CPU target 20 to 100%), presets (Light, Normal, Heavy), and the buttons **Start Demo**, **Stop Load Test** and **Restore Default Settings** (resets the sliders; defaults 50 / 5 / 120 / 5 / 50). It shows the selected configuration, users, requests per second, total and failed requests, elapsed time, the HPA's current and desired replicas, available pods, average CPU against the target, and the state: Preparing, Running, Scaling Up, Scaling Down, Completed or Failed. Sliders lock while a test runs, and any error is shown in the browser.
+
+**How a run works.** Start saves the HPA's current `maxReplicas` and CPU target (also to `.demo-runtime/hpa-original.json`), applies the selected two values, and starts Locust headlessly under the panel's supervision. The replica count is controlled **only by the HPA**: the slider sets the HPA maximum, and neither the panel nor `demo.sh` ever runs `kubectl scale` or edits the Deployment. If the cluster is not at one replica when you press Start, the panel first waits (at most 10 minutes) for the HPA to settle there. When the load ends (or you press **Stop Load Test**), the panel waits for the HPA to scale down, for at most 600 s, until `desiredReplicas == 1`, `currentReplicas == 1` and the Deployment's `readyReplicas == 1`; with Kubernetes' default 5-minute stabilisation window expect about 5 to 6 minutes. The original HPA settings are then restored, the results are shown in the browser and the terminal, and `demo.sh` exits after a short grace period (`NETSCOPE_DEMO_EXIT_GRACE`, default 30 s). If a run **fails** (for example Locust cannot start or the scale-down times out), the HPA settings are restored, the error is shown, and you can adjust and press Start Demo again.
+
+**Cleanup.** The control panel, Locust (own process group) and the port-forward are stopped on normal exit, on errors, on Ctrl+C and on SIGTERM; the HPA settings are restored first. If the panel was killed hard, the next start (or `python3 demo/control_panel.py --recover`) restores settings left behind, unless someone else has changed the HPA since. Logs and runtime files are in `.demo-runtime/` (git-ignored, never packaged).
+
+**Grafana.** Anonymous visitors get the Viewer role only (no Editor or Admin); the `admin` login still works with the password generated in Phase 2 (kept in `~/.config/netscope-monitoring/grafana-admin.env`; never in the repository or logs; show it with `monitoring/scripts/grafana-access.sh --show`). Grafana is reachable only through the `127.0.0.1` port-forward, not through a NodePort or an Ingress. Note that `localhost` in the URL is a name for your own machine; any local user on this computer can open it while the demo runs.
+
+**Options.** `NETSCOPE_DEMO_NO_BROWSER=1` prints the URLs instead of opening tabs; `NETSCOPE_DEMO_PORT`, `NETSCOPE_DEMO_EXIT_GRACE` and `NETSCOPE_LOCUST` are described at the top of `demo.sh`. Ports 3000 (Grafana) and 8765 (panel) must be free; an existing Grafana forward on 3000 is reused, not stopped.
+
+**Limitations.** The load test requests only `GET /api/v1/health`, so it shows autoscaling, not application performance. In the earlier Phase 1 run about 21% of requests failed for a reason that was never established; the panel reports failures as measured and does not hide them. Locust through the NodePort spreads traffic across pods, unlike `kubectl port-forward`. Prometheus keeps no history across pod restarts.
+
+Short presentation steps are in [`demo/PRESENTATION.md`](demo/PRESENTATION.md). How this was tested, and what was **not** tested on a real Minikube cluster, is in [`VALIDATION.md`](VALIDATION.md). Run the sandbox tests with `python3 -m unittest discover -s demo/tests` and `demo/tests/e2e_demo_sh.sh`.
 
 ---
 
