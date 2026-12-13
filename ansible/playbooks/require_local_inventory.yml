@@ -1,0 +1,18 @@
+---
+# Fails loudly when the inventory was not loaded. Without this, a play with
+# "hosts: local" is skipped and ansible-playbook still exits 0.
+- name: Confirm the local inventory is loaded
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Require a host in the 'local' group
+      ansible.builtin.assert:
+        that:
+          - groups.get('local', []) | length > 0
+        fail_msg: >-
+          No hosts in the 'local' group. Run from the ansible/ directory, or pass
+          the inventory explicitly: ansible-playbook -i ansible/inventory.ini
+          ansible/playbooks/<name>.yml
+        quiet: true

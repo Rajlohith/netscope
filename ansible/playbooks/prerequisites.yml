@@ -1,97 +1,129 @@
 ---
+- name: Check inventory
+  ansible.builtin.import_playbook: require_local_inventory.yml
+
 - name: Verify NetScope deployment prerequisites
   hosts: local
   gather_facts: false
 
   tasks:
+    - name: Look for required commands
+      ansible.builtin.shell: command -v {{ item }}
+      loop: [minikube, kubectl, diff]
+      register: tool_lookup
+      changed_when: false
+      failed_when: false
+
+    - name: Require the commands
+      ansible.builtin.assert:
+        that: missing | length == 0
+        fail_msg: >-
+          Not found on PATH: {{ missing | join(', ') }}.
+          Install them ('diff' comes from the diffutils package) and retry.
+        quiet: true
+      vars:
+        missing: >-
+          {{ tool_lookup.results | rejectattr('rc', 'equalto', 0)
+             | map(attribute='item') | list }}
+
     - name: Check Minikube status
       ansible.builtin.command:
-        argv:
-          - minikube
-          - status
+        argv: [minikube, status]
       register: minikube_status
       changed_when: false
+      failed_when: false
 
-    - name: Check Kubernetes context
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - config
-          - current-context
-      register: kube_context
-      changed_when: false
+    - name: Require a running Minikube
+      ansible.builtin.assert:
+        that: minikube_status.rc == 0
+        fail_msg: >-
+          Minikube is not fully running. Run: minikube start
+          Status: {{ minikube_status.stdout }} {{ minikube_status.stderr }}
+        quiet: true
+
+    - name: Check the Kubernetes context
+      ansible.builtin.include_tasks: tasks/check_context.yml
 
     - name: Check Kubernetes node
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - get
-          - nodes
-      register: kube_nodes
+        argv: [kubectl, get, nodes]
       changed_when: false
 
     - name: Verify Ansible installation
       ansible.builtin.command:
-        argv:
-          - ansible
-          - --version
+        argv: [ansible, --version]
       changed_when: false
 
     - name: Verify kubectl client
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - version
-          - --client
+        argv: [kubectl, version, --client]
       changed_when: false
 
-    - name: Verify existing namespace
+    - name: Look for the namespace
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - get
-          - namespace
-          - netscope
+        argv: [kubectl, get, namespace, netscope]
+      register: netscope_namespace
       changed_when: false
+      failed_when: false
 
-    - name: Verify existing Kubernetes Secret
+    - name: Require the namespace
+      ansible.builtin.assert:
+        that: netscope_namespace.rc == 0
+        fail_msg: >-
+          Namespace 'netscope' was not found.
+          Run: kubectl apply -f k8s/namespace.yaml (from the project root)
+        quiet: true
+
+    - name: Look for the Secret (name only, values are never read)
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - get
-          - secret
-          - netscope-secrets
-          - -n
-          - netscope
-          - -o
-          - name
+        argv: [kubectl, get, secret, netscope-secrets, -n, netscope, -o, name]
       register: netscope_secret
       changed_when: false
+      failed_when: false
 
-    - name: Verify existing persistent claims
+    - name: Require the Secret
+      ansible.builtin.assert:
+        that: netscope_secret.rc == 0
+        fail_msg: >-
+          Secret 'netscope-secrets' was not found. Create it as described in
+          "First-time deployment" in ansible/README.md.
+        quiet: true
+
+    - name: List images in Minikube
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - get
-          - pvc
-          - postgres-data-postgres-0
-          - uploads-pvc
-          - -n
-          - netscope
-      register: existing_pvcs
+        argv: [minikube, image, ls]
+      register: minikube_images
       changed_when: false
 
-    - name: Validate Kubernetes context
+    - name: Require the application image
       ansible.builtin.assert:
-        that:
-          - kube_context.stdout == "minikube"
-        fail_msg: "Expected Minikube context. Stopping deployment."
+        that: minikube_images.stdout is search('(^|/)netscope:local(\s|$)', multiline=True)
+        fail_msg: >-
+          Image netscope:local is not in Minikube. From the project root run:
+          docker build -t netscope:local . && minikube image load netscope:local
+        quiet: true
+
+    - name: Look for persistent claims
+      ansible.builtin.command:
+        argv: [kubectl, get, pvc, postgres-data-postgres-0, uploads-pvc, -n, netscope]
+      register: existing_pvcs
+      changed_when: false
+      failed_when: false
+
+    - name: Check Metrics Server
+      ansible.builtin.command:
+        argv: [kubectl, top, nodes]
+      register: node_metrics
+      changed_when: false
+      failed_when: false
 
     - name: Display prerequisite results
       ansible.builtin.debug:
         msg:
-          - "Minikube is running."
-          - "Kubernetes context: {{ kube_context.stdout }}"
-          - "NetScope namespace exists."
-          - "Existing Secret is present."
-          - "Existing PVCs are present."
+          - "Required checks passed (context: {{ kube_context.stdout }})."
+          - >-
+            {{ 'Persistent claims are present.' if existing_pvcs.rc == 0
+               else 'NOTE: persistent claims not found yet. deploy.yml creates them on a first deployment.' }}
+          - >-
+            {{ 'Metrics are available.' if node_metrics.rc == 0
+               else 'WARNING: no metrics, so the HPA cannot scale. Run: minikube addons enable metrics-server' }}

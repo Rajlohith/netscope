@@ -42,7 +42,11 @@ ansible/
 └── playbooks/
     ├── prerequisites.yml
     ├── deploy.yml
-    └── verify.yml
+    ├── verify.yml
+    ├── require_local_inventory.yml   # imported by all three
+    └── tasks/
+        ├── apply.yml                 # diff, then apply only if different
+        └── check_context.yml         # requires the minikube context
 ```
 
 ## Configuration files
@@ -62,7 +66,7 @@ become = False
 
 | Setting | Effect |
 |---|---|
-| `inventory = ./inventory.ini` | Uses the local inventory. The path is relative, so run `ansible-playbook` from this `ansible/` directory. |
+| `inventory = ./inventory.ini` | Uses the local inventory (resolved relative to `ansible.cfg`). Ansible only picks up this file automatically when run from `ansible/`; elsewhere pass `-i`. |
 | `interpreter_python = auto_silent` | Lets Ansible discover a Python interpreter without warnings (the inventory also pins one, below). |
 | `retry_files_enabled = False` | No `.retry` files are written. |
 | `host_key_checking = False` | Not relevant for a local connection. |
@@ -96,60 +100,22 @@ The development environment was Fedora Linux with Docker. All playbooks use `ans
 
 ### prerequisites.yml
 
-A read-only check. It changes nothing in the cluster. It runs ten tasks:
+A read-only check. It stops with an explanation and a suggested command when any of these is missing: `minikube`, `kubectl` or `diff` on `PATH`; a running Minikube; the `minikube` context; a reachable node; the `netscope` namespace; the `netscope-secrets` Secret (name only, values are never read); the `netscope:local` image in Minikube.
 
-| Check | Command |
-|---|---|
-| Minikube status | `minikube status` |
-| Current Kubernetes context | `kubectl config current-context` |
-| Node availability | `kubectl get nodes` |
-| Ansible installed | `ansible --version` |
-| `kubectl` client available | `kubectl version --client` |
-| Namespace exists | `kubectl get namespace netscope` |
-| Secret exists | `kubectl get secret netscope-secrets -n netscope -o name` (prints only the resource name, never values) |
-| Persistent claims exist | `kubectl get pvc postgres-data-postgres-0 uploads-pvc -n netscope` |
-| **Context is `minikube`** | `assert` that the current context equals `minikube`; stops with "Expected Minikube context. Stopping deployment." otherwise |
-| Summary | Prints a short confirmation message |
-
-Because it checks for an **existing** namespace, Secret and claims, it is meant for an environment that has already been set up. On a brand-new cluster it fails at the namespace check; see [first-time deployment](#first-time-deployment).
+Missing persistent claims (normal before the first deployment) and unavailable metrics are reported but do not stop it.
 
 ### deploy.yml
 
-Applies the manifests from `../k8s/` in dependency order and waits for each stage. The repository root is derived from the playbook location (`playbook_dir`), so the playbook finds the manifests regardless of the directory it is started from.
+Checks the Kubernetes context and the Secret, then applies the manifests from `../k8s/` in dependency order. For each manifest except the migration Job it runs `kubectl diff` first and applies only when there is a difference.
 
-```mermaid
-flowchart TD
-    A["Apply namespace, ConfigMap, uploads storage"] --> B["Apply PostgreSQL and Valkey"]
-    B --> C["Wait: StatefulSet postgres, Deployment valkey"]
-    C --> D{"Existing netscope-migration Job succeeded and rerun_migrations is false?"}
-    D -->|"yes"| G["Skip migration"]
-    D -->|"no Job"| E["Apply migration Job"]
-    D -->|"Job incomplete or rerun requested"| F["Delete the Job, then apply it again"]
-    F --> E
-    E --> H["Wait for Job completion"]
-    G --> I["Apply web and worker"]
-    H --> I
-    I --> J["Apply HPA"]
-    J --> K["Wait: netscope-web, netscope-worker"]
-    K --> L["Print completion message"]
-```
-
-| Stage | Tasks |
+| Stage | Behaviour |
 |---|---|
-| Foundation | Apply `namespace.yaml`, `configmap.yaml`, `storage.yaml`. |
-| Data services | Apply `postgres.yaml` and `valkey.yaml`; wait for `statefulset/postgres` (180 s) and `deployment/valkey` (120 s). |
-| Migration | Read `.status.succeeded` of Job `netscope-migration`. If the Job is missing, apply it. If it exists but has not succeeded, or `rerun_migrations` is true, delete it and apply it again. If it already succeeded, skip. When the Job was applied, wait up to 180 s for it to complete. |
-| Application | Apply `web.yaml` and `worker.yaml`. |
-| Autoscaling | Apply `hpa.yaml`. |
-| Readiness | Wait for `deployment/netscope-web` and `deployment/netscope-worker` (180 s each), then print "NetScope deployment completed successfully." |
+| Foundation and data services | Namespace, ConfigMap, uploads claim, PostgreSQL, Valkey; wait for PostgreSQL and Valkey. |
+| Migration | Missing Job: apply it. Succeeded: skip. Running: wait for it. Failed, or `rerun_migrations=true`: delete and apply again. |
+| Application | Web and worker. The live replica count (when above 1) and a `NodePort` Service type are kept, so a redeploy does not undo HPA scaling or `demo.sh`. `web.yaml` itself is not modified. |
+| Autoscaling and readiness | Apply the HPA (CPU 50%, 1 to 5 replicas); wait for web and worker. |
 
-The only variable is:
-
-```yaml
-rerun_migrations: false
-```
-
-Override it on the command line to force a migration re-run (see below). Deleting the migration Job removes only the Job; it does not touch the PostgreSQL StatefulSet or any persistent volume claim.
+The only variable is `rerun_migrations` (default `false`). No PersistentVolumeClaim or database storage is ever deleted.
 
 ### verify.yml
 
@@ -163,15 +129,27 @@ A read-only report. It runs five `kubectl` queries and prints the output togethe
 | `kubectl get hpa -n netscope` | Autoscaler targets and replica counts |
 | `kubectl top pods -n netscope` | Pod CPU and memory (requires Metrics Server) |
 
-`verify.yml` displays the state; it does not assert that everything is ready. Read the output (or watch for a failing `kubectl` command) to judge health.
+`verify.yml` checks the context, prints the report, and fails if pod metrics are unavailable. It does not assert that every workload is ready, so read the output.
 
 ## Running the playbooks
 
-Run every command from the `ansible/` directory so that `ansible.cfg` and `inventory.ini` are found.
+From the `ansible/` directory:
 
 ```bash
 cd ansible
+ansible local --list-hosts        # must list: localhost
+ansible-playbook -i inventory.ini playbooks/prerequisites.yml
+ansible-playbook -i inventory.ini playbooks/deploy.yml
+ansible-playbook -i inventory.ini playbooks/verify.yml
 ```
+
+From the project root:
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/playbooks/deploy.yml
+```
+
+`./demo.sh` works from any directory. A playbook started without the inventory now fails with a message instead of being skipped.
 
 ### First-time deployment
 
@@ -183,6 +161,7 @@ kubectl create secret generic netscope-secrets \
   --namespace netscope \
   --from-literal=POSTGRES_PASSWORD="$(openssl rand -hex 24)" \
   --from-literal=NETSCOPE_SECRET_KEY="$(openssl rand -base64 48)"
+docker build -t netscope:local ..
 minikube image load netscope:local
 ansible-playbook playbooks/deploy.yml
 ansible-playbook playbooks/verify.yml
@@ -198,7 +177,7 @@ ansible-playbook playbooks/deploy.yml          # apply the manifests
 ansible-playbook playbooks/verify.yml          # report the result
 ```
 
-Run `prerequisites.yml` first: it is the only playbook that checks the Kubernetes context. `deploy.yml` applies to whichever context is current.
+All three playbooks require the `minikube` context. Loading a new image does not restart running pods; use `kubectl rollout restart deployment/netscope-web deployment/netscope-worker -n netscope`.
 
 ### Re-running migrations
 
@@ -211,47 +190,20 @@ ansible-playbook playbooks/deploy.yml -e rerun_migrations=true
 ### Optional syntax check
 
 ```bash
-ansible-playbook playbooks/deploy.yml --syntax-check
+ansible-playbook -i inventory.ini playbooks/prerequisites.yml playbooks/deploy.yml playbooks/verify.yml --syntax-check
 ```
 
 ## Test results
 
-The playbooks were executed against the Minikube deployment with these recorded results:
-
-| Command | Result | Notes |
-|---|---|---|
-| `ansible-playbook playbooks/prerequisites.yml` | `ok=10 changed=0 unreachable=0 failed=0` | All checks passed; no Secret values printed. |
-| `ansible-playbook playbooks/deploy.yml` | `ok=14 changed=1 failed=0 skipped=3` | The completed migration Job was skipped. |
-| `ansible-playbook playbooks/deploy.yml -e rerun_migrations=true` | `ok=17 changed=3 failed=0 skipped=0` | The Job was deleted, recreated and completed. |
-| `ansible-playbook playbooks/verify.yml` | `ok=6 changed=0 failed=0` | See below. |
-
-`verify.yml` confirmed:
-
-| Component | State |
-|---|---|
-| Web Deployment | 1/1 ready |
-| Worker Deployment | 1/1 ready |
-| Valkey Deployment | 1/1 ready |
-| PostgreSQL StatefulSet | 1/1 ready |
-| PostgreSQL PVC | `Bound`, 2Gi |
-| Uploads PVC | `Bound`, 2Gi |
-| Migration Job | Complete, 1/1 |
-| HPA | Active, CPU 1%/50%, minimum 1, maximum 5, 1 replica |
-| Pod resource metrics | Available |
-
-After the deployment, the application was exposed with `kubectl port-forward -n netscope service/netscope-web 8000:8000` and `GET /api/v1/health` returned the healthy response:
-
-```bash
-curl -i http://localhost:8000/api/v1/health
-```
+See [`../VALIDATION.md`](../VALIDATION.md) for what was tested for this version and what still needs to be run on Minikube.
 
 ## Behaviour notes
 
-- **Context safety.** Only `prerequisites.yml` checks that the context is `minikube`. `deploy.yml` does not, so check before deploying if you use several clusters.
-- **`changed` reporting.** Each apply task reports `changed` when `kubectl apply` prints `created` or `configured`. The PostgreSQL apply task was reported as `changed` even though `kubectl diff -f ../k8s/postgres.yaml` produced no output. This is a reporting quirk that has not been fixed; the deployment itself was not affected.
-- **Replica count.** `web.yaml` declares `replicas: 1`, so running `deploy.yml` while the HPA has scaled the web Deployment resets it to one replica; the HPA then scales it up again if load persists.
+- **Context safety.** All three playbooks stop unless the current context is `minikube`.
+- **`changed` reporting.** Manifests are applied only when `kubectl diff` finds a difference. A migration re-run always reports `changed`.
+- **Replica count.** A redeploy keeps the live web replica count while the HPA has it above 1.
 - **Persistent data.** No playbook deletes a PersistentVolumeClaim, a PersistentVolume or any database storage, and none should be added to routine deployment or cleanup. The only deletion performed is the migration Job.
-- **Secrets.** The Secret is created outside Ansible and is never read or printed by the playbooks.
+- **Secrets.** The Secret is created outside Ansible and its values are never read or printed.
 
 ## Troubleshooting
 
@@ -260,7 +212,7 @@ curl -i http://localhost:8000/api/v1/health
 | `Expected Minikube context. Stopping deployment.` | The current context is not `minikube`. Run `kubectl config current-context` and `kubectl config use-context minikube`. |
 | `prerequisites.yml` fails on the namespace, Secret or PVC check | The environment has not been set up yet. Follow [first-time deployment](#first-time-deployment); the PVC check passes only after PostgreSQL and the uploads claim have been created. |
 | `minikube` or `kubectl: command not found` | Install the tool or fix `PATH`; the playbooks call both directly. |
-| No inventory or `localhost` warnings | Run from the `ansible/` directory so `ansible.cfg` is picked up. |
+| `No hosts in the 'local' group`, or `no hosts matched` | The inventory was not loaded. Add `-i inventory.ini` (from `ansible/`) or `-i ansible/inventory.ini` (from the root). |
 | Wait for PostgreSQL or Valkey times out | `kubectl get pods -n netscope` and `kubectl describe pod <pod> -n netscope`. A missing `netscope-secrets` Secret or a missing image are common causes. |
 | Image errors (`ErrImageNeverPull`, `ImagePullBackOff`) | Run `minikube image load netscope:local`. |
 | Wait for migration times out or the Job fails | `kubectl logs job/netscope-migration -n netscope`. Check PostgreSQL readiness and that the Secret password matches the database. |
@@ -272,7 +224,6 @@ Implemented behaviour is described above. The following are **not** implemented:
 
 - Starting Minikube, building or loading the image, and creating the Secret are manual steps.
 - Remote or SSH-based deployment: the inventory contains only `localhost`.
-- `deploy.yml` does not check the Kubernetes context; `verify.yml` reports state without asserting readiness.
-- The PostgreSQL `changed` reporting quirk described above.
+- `verify.yml` reports state without asserting readiness.
 
-Possible future improvements: run the context check inside `deploy.yml`, add readiness assertions to `verify.yml`, manage the Secret with Ansible Vault, and organise the tasks into roles.
+Possible future improvements: add readiness assertions to `verify.yml`, manage the Secret with Ansible Vault, and organise the tasks into roles.

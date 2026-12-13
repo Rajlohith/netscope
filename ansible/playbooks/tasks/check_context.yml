@@ -1,0 +1,18 @@
+---
+- name: Read the current Kubernetes context
+  ansible.builtin.command:
+    argv: [kubectl, config, current-context]
+  register: kube_context
+  changed_when: false
+  failed_when: false
+
+- name: Require the Minikube context
+  ansible.builtin.assert:
+    that:
+      - kube_context.rc == 0
+      - kube_context.stdout == "minikube"
+    fail_msg: >-
+      Expected kubectl context 'minikube', got
+      '{{ kube_context.stdout | default('none', true) }}'.
+      Run: kubectl config use-context minikube
+    quiet: true

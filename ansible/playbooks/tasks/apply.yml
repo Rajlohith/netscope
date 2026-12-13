@@ -1,0 +1,26 @@
+---
+# Apply a manifest only when the cluster differs from it.
+# Input: manifest (file name in k8s/), or manifest_stdin (rendered JSON).
+- name: "Compare with the cluster: {{ manifest }}"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - diff
+      - -f
+      - "{{ '-' if manifest_stdin is defined else repo_root ~ '/k8s/' ~ manifest }}"
+    stdin: "{{ manifest_stdin | default(omit) }}"
+  register: manifest_diff
+  changed_when: false
+  # kubectl diff: 0 = no difference, 1 = differences, above 1 = error
+  failed_when: manifest_diff.rc not in [0, 1]
+
+- name: "Apply: {{ manifest }}"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - apply
+      - -f
+      - "{{ '-' if manifest_stdin is defined else repo_root ~ '/k8s/' ~ manifest }}"
+    stdin: "{{ manifest_stdin | default(omit) }}"
+  when: manifest_diff.rc == 1
+  changed_when: true

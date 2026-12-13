@@ -1,4 +1,7 @@
 ---
+- name: Check inventory
+  ansible.builtin.import_playbook: require_local_inventory.yml
+
 - name: Deploy NetScope on Minikube
   hosts: local
   gather_facts: false
@@ -8,119 +11,78 @@
     repo_root: "{{ playbook_dir | dirname | dirname }}"
 
   tasks:
-    - name: Apply namespace
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/namespace.yaml"
-      register: namespace_apply
-      changed_when: "'created' in namespace_apply.stdout or 'configured' in namespace_apply.stdout"
+    - name: Check the Kubernetes context
+      ansible.builtin.include_tasks: tasks/check_context.yml
 
-    - name: Apply ConfigMap
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/configmap.yaml"
-      register: configmap_apply
-      changed_when: "'created' in configmap_apply.stdout or 'configured' in configmap_apply.stdout"
+    - name: Apply the namespace
+      ansible.builtin.include_tasks: tasks/apply.yml
+      vars:
+        manifest: namespace.yaml
 
-    - name: Apply upload storage configuration
+    - name: Look for the application Secret
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/storage.yaml"
-      register: storage_apply
-      changed_when: "'created' in storage_apply.stdout or 'configured' in storage_apply.stdout"
+        argv: [kubectl, get, secret, netscope-secrets, -n, netscope, -o, name]
+      register: app_secret
+      changed_when: false
+      failed_when: false
 
-    - name: Apply PostgreSQL
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/postgres.yaml"
-      register: postgres_apply
-      changed_when: "'created' in postgres_apply.stdout or 'configured' in postgres_apply.stdout"
+    - name: Require the application Secret
+      ansible.builtin.assert:
+        that: app_secret.rc == 0
+        fail_msg: >-
+          Secret 'netscope-secrets' was not found in namespace 'netscope'. Create
+          it first (see "First-time deployment" in ansible/README.md).
+          kubectl said: {{ app_secret.stderr }}
+        quiet: true
 
-    - name: Apply Valkey
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/valkey.yaml"
-      register: valkey_apply
-      changed_when: "'created' in valkey_apply.stdout or 'configured' in valkey_apply.stdout"
+    - name: Apply configuration, storage and data services
+      ansible.builtin.include_tasks: tasks/apply.yml
+      loop: [configmap.yaml, storage.yaml, postgres.yaml, valkey.yaml]
+      loop_control:
+        loop_var: manifest
 
     - name: Wait for PostgreSQL
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - rollout
-          - status
-          - statefulset/postgres
-          - -n
-          - netscope
-          - --timeout=180s
+        argv: [kubectl, rollout, status, statefulset/postgres, -n, netscope, --timeout=180s]
       changed_when: false
 
     - name: Wait for Valkey
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - rollout
-          - status
-          - deployment/valkey
-          - -n
-          - netscope
-          - --timeout=120s
+        argv: [kubectl, rollout, status, deployment/valkey, -n, netscope, --timeout=120s]
       changed_when: false
 
-    - name: Check existing migration Job
+    - name: Read the existing migration Job
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - get
-          - job
-          - netscope-migration
-          - -n
-          - netscope
-          - -o
-          - "jsonpath={.status.succeeded}"
+        argv: [kubectl, get, job, netscope-migration, -n, netscope, --ignore-not-found, -o, json]
       register: migration_job
-      failed_when: migration_job.rc != 0 and 'NotFound' not in migration_job.stderr
       changed_when: false
 
-    - name: Remove incomplete or explicitly requested migration Job
+    - name: Work out the migration state
+      ansible.builtin.set_fact:
+        migration_exists: "{{ migration_job.stdout | length > 0 }}"
+        migration_succeeded: >-
+          {{ migration_job.stdout | length > 0 and
+             (migration_job.stdout | from_json).get('status', {}).get('succeeded', 0) | int > 0 }}
+        migration_failed: >-
+          {{ migration_job.stdout | length > 0 and
+             (migration_job.stdout | from_json).get('status', {}).get('conditions', [])
+             | selectattr('type', 'equalto', 'Failed')
+             | selectattr('status', 'equalto', 'True') | list | length > 0 }}
+
+    # A Job that is still running is left alone and simply waited for.
+    - name: Remove a failed or explicitly re-run migration Job
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - delete
-          - job
-          - netscope-migration
-          - -n
-          - netscope
+        argv: [kubectl, delete, job, netscope-migration, -n, netscope]
       when:
-        - migration_job.rc == 0
-        - migration_job.stdout != "1" or rerun_migrations | bool
+        - migration_exists | bool
+        - migration_failed | bool or rerun_migrations | bool
       changed_when: true
 
-    - name: Apply database migration Job
+    - name: Apply the database migration Job
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/migration.yaml"
-      when: migration_job.rc != 0 or migration_job.stdout != "1" or rerun_migrations | bool
-      register: migration_apply
-      changed_when: "'created' in migration_apply.stdout or 'configured' in migration_apply.stdout"
+        argv: [kubectl, apply, -f, "{{ repo_root }}/k8s/migration.yaml"]
+      when: not (migration_exists | bool) or migration_failed | bool or rerun_migrations | bool
+      changed_when: true
 
     - name: Wait for database migration
       ansible.builtin.command:
@@ -132,61 +94,77 @@
           - -n
           - netscope
           - --timeout=180s
-      when: migration_job.rc != 0 or migration_job.stdout != "1" or rerun_migrations | bool
+      when: not (migration_succeeded | bool) or rerun_migrations | bool
       changed_when: false
 
-    - name: Apply web Deployment and Service
+    # web.yaml says replicas: 1 and type: ClusterIP. Applying it as-is would
+    # undo HPA scaling and the NodePort set by demo.sh, so keep the live values.
+    - name: Read the live web replica count
       ansible.builtin.command:
         argv:
           - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/web.yaml"
-      register: web_apply
-      changed_when: "'created' in web_apply.stdout or 'configured' in web_apply.stdout"
+          - get
+          - deployment
+          - netscope-web
+          - -n
+          - netscope
+          - --ignore-not-found
+          - -o
+          - "jsonpath={.spec.replicas}"
+      register: live_replicas
+      changed_when: false
 
-    - name: Apply worker Deployment
+    - name: Read the live web Service type
       ansible.builtin.command:
         argv:
           - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/worker.yaml"
-      register: worker_apply
-      changed_when: "'created' in worker_apply.stdout or 'configured' in worker_apply.stdout"
+          - get
+          - service
+          - netscope-web
+          - -n
+          - netscope
+          - --ignore-not-found
+          - -o
+          - "jsonpath={.spec.type}"
+      register: live_service_type
+      changed_when: false
 
-    - name: Apply HPA
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - apply
-          - -f
-          - "{{ repo_root }}/k8s/hpa.yaml"
-      register: hpa_apply
-      changed_when: "'created' in hpa_apply.stdout or 'configured' in hpa_apply.stdout"
+    - name: Merge live values into the web manifest (the file is not modified)
+      ansible.builtin.set_fact:
+        web_items: "{{ web_items | default([]) + [item | combine(override, recursive=True)] }}"
+      loop: >-
+        {{ lookup('ansible.builtin.file', repo_root ~ '/k8s/web.yaml')
+           | from_yaml_all | select | list }}
+      loop_control:
+        label: "{{ item.kind }}/{{ item.metadata.name }}"
+      vars:
+        override: >-
+          {{ {'spec': {'replicas': live_replicas.stdout | int}}
+             if item.kind == 'Deployment' and (live_replicas.stdout | default('0', true) | int) > 1
+             else {'spec': {'type': 'NodePort'}}
+             if item.kind == 'Service' and live_service_type.stdout == 'NodePort'
+             else {} }}
+
+    - name: Apply the web Deployment and Service
+      ansible.builtin.include_tasks: tasks/apply.yml
+      vars:
+        manifest: web.yaml
+        manifest_stdin: "{{ {'apiVersion': 'v1', 'kind': 'List', 'items': web_items} | to_json }}"
+
+    - name: Apply the worker Deployment and HPA
+      ansible.builtin.include_tasks: tasks/apply.yml
+      loop: [worker.yaml, hpa.yaml]
+      loop_control:
+        loop_var: manifest
 
     - name: Wait for web deployment
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - rollout
-          - status
-          - deployment/netscope-web
-          - -n
-          - netscope
-          - --timeout=180s
+        argv: [kubectl, rollout, status, deployment/netscope-web, -n, netscope, --timeout=180s]
       changed_when: false
 
     - name: Wait for worker deployment
       ansible.builtin.command:
-        argv:
-          - kubectl
-          - rollout
-          - status
-          - deployment/netscope-worker
-          - -n
-          - netscope
-          - --timeout=180s
+        argv: [kubectl, rollout, status, deployment/netscope-worker, -n, netscope, --timeout=180s]
       changed_when: false
 
     - name: Display deployment result

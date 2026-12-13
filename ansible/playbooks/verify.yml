@@ -1,9 +1,15 @@
 ---
+- name: Check inventory
+  ansible.builtin.import_playbook: require_local_inventory.yml
+
 - name: Verify NetScope Kubernetes deployment
   hosts: local
   gather_facts: false
 
   tasks:
+    - name: Check the Kubernetes context
+      ansible.builtin.include_tasks: tasks/check_context.yml
+
     - name: Verify application workloads and services
       ansible.builtin.command:
         argv:
@@ -58,6 +64,7 @@
           - netscope
       register: pod_metrics
       changed_when: false
+      failed_when: false
 
     - name: Display verification results
       ansible.builtin.debug:
@@ -70,4 +77,12 @@
           - "Autoscaling:"
           - "{{ hpa_status.stdout }}"
           - "Resource metrics:"
-          - "{{ pod_metrics.stdout }}"
+          - "{{ pod_metrics.stdout if pod_metrics.rc == 0 else pod_metrics.stderr }}"
+
+    - name: Require resource metrics
+      ansible.builtin.assert:
+        that: pod_metrics.rc == 0
+        fail_msg: >-
+          Pod metrics are unavailable, so the HPA cannot scale. Run:
+          minikube addons enable metrics-server (then wait about a minute).
+        quiet: true

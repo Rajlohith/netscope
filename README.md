@@ -980,27 +980,29 @@ The `ansible/` directory automates the Kubernetes deployment above for a **local
 
 | Playbook | Purpose |
 |---|---|
-| `prerequisites.yml` | Read-only check of Minikube, `kubectl`, the current context (must be `minikube`), nodes, namespace, Secret and persistent claims. Changes nothing. |
+| `prerequisites.yml` | Read-only check of Minikube, `kubectl`, the current context (must be `minikube`), nodes, namespace, Secret, image, claims and metrics. Changes nothing. |
 | `deploy.yml` | Applies the namespace, ConfigMap, storage, PostgreSQL, Valkey, migration Job, web, worker and HPA manifests in order, waiting for each stage. A completed migration Job is skipped unless you pass `-e rerun_migrations=true`. |
 | `verify.yml` | Read-only report of workloads, claims, Jobs, the HPA and pod resource metrics. It displays state; it does not assert that everything is ready. |
 
-Run the playbooks from the `ansible/` directory so that `ansible.cfg` and `inventory.ini` are found:
+Run the playbooks with the inventory passed explicitly (from the project root, use `-i ansible/inventory.ini ansible/playbooks/<name>.yml`):
 
 ```bash
 cd ansible
-ansible-playbook playbooks/prerequisites.yml
-ansible-playbook playbooks/deploy.yml
-ansible-playbook playbooks/verify.yml
+ansible local --list-hosts        # must list: localhost
+ansible-playbook -i inventory.ini playbooks/prerequisites.yml
+ansible-playbook -i inventory.ini playbooks/deploy.yml
+ansible-playbook -i inventory.ini playbooks/verify.yml
 ```
 
 The playbooks do **not** start Minikube, build or load the `netscope:local` image, install Metrics Server, or create the `netscope-secrets` Secret; do those first. On a cluster where NetScope has never been deployed, create the namespace and the Secret before `deploy.yml`, because `prerequisites.yml` expects them to exist (see "First-time deployment" in [`ansible/README.md`](ansible/README.md)).
 
 Things to know before using them:
 
-- Only `prerequisites.yml` checks the Kubernetes context. `deploy.yml` applies to whichever context is current, so run the prerequisites playbook first if you use several clusters.
-- Re-running `deploy.yml` while the HPA has scaled the web Deployment resets it to one replica, because `web.yaml` declares `replicas: 1`; the HPA then scales it up again if load persists.
+- All three playbooks stop unless the current context is `minikube`.
+- Manifests are applied only when `kubectl diff` finds a difference, and a redeploy keeps the HPA's replica count.
 - No playbook deletes a PersistentVolumeClaim or any database storage. The only deletion is the migration Job.
-- Tested with Ansible Core 2.22.0, kubectl 1.37.2 and Minikube 1.38.1 on Fedora Linux.
+- The earlier version was run with Ansible Core 2.22.0, kubectl 1.37.2 and Minikube 1.38.1 on Fedora Linux; see [`VALIDATION.md`](VALIDATION.md) for the current one.
+- `./demo.sh` runs the three playbooks, exposes the web Service as a NodePort and runs the Locust test (needs `konsole` and `.venv-locust`).
 
 ---
 
