@@ -32,3 +32,8 @@ node_modules/
 
 # Locust virtual environment
 .venv-locust/
+
+# Monitoring: generated Grafana credentials must never be committed
+monitoring/.secrets/
+grafana-admin*.env
+*.secret

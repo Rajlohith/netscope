@@ -421,6 +421,8 @@ Remember to rerun the migration Job (step 7) when the new image contains new mig
 
 Implemented: namespace, configuration, Secret-based credentials, persistent storage, PostgreSQL, Valkey, migration Job, web and worker deployments, health probes on the web pod, resource requests and limits, non-root web and worker pods, CPU-based Horizontal Pod Autoscaling of the web Deployment (1 to 5 replicas, 50% CPU target), a Locust load-test script, and the verified end-to-end analysis and scaling runs above.
 
+Monitoring of the autoscaler with Prometheus and Grafana is provided separately in [`../monitoring/`](../monitoring/README.md); it does not change these manifests.
+
 Not implemented yet: autoscaling of the Celery worker, load tests of upload and analysis paths, investigation of the load-test failures, Ansible automation, an Ingress, and TLS. PostgreSQL, Valkey and the worker run as single replicas.
 
 One constraint to keep in mind when scaling: `uploads-pvc` uses `ReadWriteOnce`, which restricts the volume to pods on one node. This works on a single-node Minikube cluster, where all five web replicas ran; spreading web replicas across several nodes would require storage that supports `ReadWriteMany`.

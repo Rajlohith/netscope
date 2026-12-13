@@ -54,6 +54,7 @@ NetScope analyses **capture files that users upload** (PCAP and PCAPNG). It does
   - [Autoscaling and load testing](#autoscaling-and-load-testing)
   - [Kubernetes scope and limits](#kubernetes-scope-and-limits)
 - [Ansible Automation](#ansible-automation)
+- [Monitoring (Prometheus and Grafana)](#monitoring-prometheus-and-grafana)
 - [Configuration Reference](#configuration-reference)
 - [API Reference](#api-reference)
 - [Testing and Validation](#testing-and-validation)
@@ -483,6 +484,7 @@ netscope/
 ├── LICENSE                   # Apache License 2.0
 ├── k8s/                      # Kubernetes manifests and deployment guide (see k8s/README.md)
 ├── ansible/                  # Ansible playbooks that apply the manifests (see ansible/README.md)
+├── monitoring/               # Prometheus and Grafana via Helm, dashboard and scripts (see monitoring/README.md)
 ├── load-testing/
 │   └── locustfile.py         # Locust script used for the autoscaling test
 ├── backend/
@@ -1006,6 +1008,25 @@ Things to know before using them:
 
 ---
 
+## Monitoring (Prometheus and Grafana)
+
+The `monitoring/` directory adds a lightweight monitoring stack to the Minikube deployment: the pinned `prometheus-community/kube-prometheus-stack` Helm chart (version 96.2.1) with Prometheus, kube-state-metrics and Grafana. Alertmanager, Node Exporter and log tooling (Loki) are not installed. A provisioned Grafana dashboard, **NetScope Kubernetes Autoscaling**, shows the HPA's desired and current replicas, the available `netscope-web` pods and their CPU usage.
+
+Prometheus only observes. The HPA keeps reading CPU from the Kubernetes Metrics API served by Metrics Server, which the scripts check but never modify. The HPA target (50% CPU) and replica limits (1 to 5) are unchanged.
+
+```bash
+monitoring/scripts/install.sh                 # Helm install, Grafana login generated locally
+monitoring/scripts/verify.sh                  # readiness, scrape targets, every dashboard query
+monitoring/scripts/grafana-access.sh          # http://localhost:3000
+monitoring/scripts/grafana-access.sh --show   # print the generated login
+monitoring/scripts/upgrade.sh
+monitoring/scripts/remove.sh
+```
+
+The Grafana password is generated with `openssl`, kept in a Kubernetes Secret and in a `0600` file under `~/.config/netscope-monitoring/`, and never stored in the repository. Full instructions, the panel-by-panel metric table and troubleshooting are in [`monitoring/README.md`](monitoring/README.md); what was and was not verified is in [`VALIDATION.md`](VALIDATION.md). The stack has not yet been run on a live cluster.
+
+---
+
 ## Configuration Reference
 
 | Variable | Purpose | Required | Default | Example |
@@ -1192,7 +1213,7 @@ uv run pytest tests/e2e
 - **Dashboard** protocol distribution uses the user's 100 most recent analysed captures.
 - **Not implemented:** live capture, login rate limiting, email verification, password reset.
 - **Not covered by automated tests:** a live PostgreSQL and a live broker (see [Testing and Validation](#testing-and-validation)).
-- **Kubernetes and Ansible:** verified on a single-node Minikube cluster only. There is no Ingress or TLS, the load test covered only the health endpoint and showed an unexplained failure rate, and the Ansible playbooks work against `localhost` only (see [Kubernetes scope and limits](#kubernetes-scope-and-limits)).
+- **Kubernetes and Ansible:** verified on a single-node Minikube cluster only. There is no Ingress or TLS, the load test covered only the health endpoint and showed an unexplained failure rate, and the Ansible playbooks work against `localhost` only (see [Kubernetes scope and limits](#kubernetes-scope-and-limits)). The monitoring stack (Phase 2) is configured and statically checked but not yet verified on a live cluster, and keeps Prometheus data in an `emptyDir` (see [Monitoring](#monitoring-prometheus-and-grafana)).
 
 
 ## Contributing

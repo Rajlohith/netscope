@@ -1,0 +1,146 @@
+# Helm values for prometheus-community/kube-prometheus-stack, tuned for a
+# local single-node Minikube cluster. The chart version is pinned in
+# ../versions.env. Only values that differ from the chart defaults are set.
+#
+# Contains no secrets: the Grafana admin login is read from the Secret
+# "netscope-grafana-admin", which monitoring/scripts/install.sh creates with a
+# randomly generated password.
+
+# --- Components that are not needed -----------------------------------------
+
+# No alert routing is required for the autoscaling demo.
+alertmanager:
+  enabled: false
+
+# Node-level host metrics are not used by the dashboard.
+nodeExporter:
+  enabled: false
+
+# The chart's stock recording/alerting rules and the stock Grafana dashboards
+# are not used. Only the raw metrics queried by the NetScope dashboard are.
+defaultRules:
+  create: false
+
+# Minikube's control-plane components bind to localhost, so these scrape
+# targets would only show as DOWN. kube-apiserver series are large and unused.
+kubeApiServer:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeEtcd:
+  enabled: false
+coreDns:
+  enabled: false
+kubeDns:
+  enabled: false
+
+# --- Components that are required -------------------------------------------
+
+crds:
+  enabled: true
+
+# kube-state-metrics: source of the HPA and Deployment replica metrics.
+kubeStateMetrics:
+  enabled: true
+
+kube-state-metrics:
+  # Only the collectors the dashboard needs:
+  #   horizontalpodautoscalers -> kube_horizontalpodautoscaler_*
+  #   deployments              -> kube_deployment_status_replicas_available
+  #   pods                     -> kube_pod_* (pod metadata)
+  collectors:
+    - deployments
+    - horizontalpodautoscalers
+    - pods
+  prometheus:
+    monitor:
+      http:
+        interval: 15s
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+# The kubelet ServiceMonitor scrapes cAdvisor (container_cpu_usage_seconds_total).
+# The kubelet probe and resource endpoints are not used.
+kubelet:
+  enabled: true
+  serviceMonitor:
+    cAdvisor: true
+    cAdvisorInterval: 15s
+    probes: false
+    resource: false
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 192Mi
+
+prometheus:
+  prometheusSpec:
+    scrapeInterval: 15s
+    # Short retention and no PersistentVolumeClaim: this is a demo stack.
+    # Metrics are lost when the Prometheus pod is recreated.
+    retention: 24h
+    retentionSize: 1GiB
+    resources:
+      requests:
+        cpu: 100m
+        memory: 400Mi
+      limits:
+        memory: 1Gi
+
+# --- Grafana -----------------------------------------------------------------
+
+grafana:
+  enabled: true
+  # The stock dashboards depend on the recording rules disabled above.
+  defaultDashboardsEnabled: false
+  # Not needed for this stack.
+  serviceMonitor:
+    enabled: false
+
+  # Credentials come from a Secret that install.sh generates locally.
+  # No password is stored in this file or in the repository.
+  admin:
+    existingSecret: netscope-grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 384Mi
+
+  # Provisioning. Both are the chart's supported sidecar mechanism:
+  #  * datasource: the chart provisions a Prometheus datasource with the fixed
+  #    uid "prometheus" (the uid used by the dashboard JSON).
+  #  * dashboards: the sidecar loads every ConfigMap that has the label
+  #    grafana_dashboard=1 in any namespace (see ../grafana/kustomization.yaml).
+  sidecar:
+    datasources:
+      enabled: true
+      defaultDatasourceEnabled: true
+      isDefaultDatasource: true
+      name: Prometheus
+      uid: prometheus
+      alertmanager:
+        enabled: false
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+      provider:
+        allowUiUpdates: false

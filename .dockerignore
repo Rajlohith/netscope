@@ -39,3 +39,7 @@ instance/
 npm-debug.log*
 .env.local
 .env.*.local
+
+# Monitoring stack (not part of the application image)
+monitoring/
+grafana-admin*.env

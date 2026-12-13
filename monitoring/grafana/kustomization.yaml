@@ -1,0 +1,19 @@
+# Provisions the NetScope dashboard into Grafana.
+#
+# The Grafana sidecar (enabled in helm/kube-prometheus-stack-values.yaml) watches
+# for ConfigMaps labelled grafana_dashboard=1 and loads their JSON files as
+# provisioned dashboards. Apply with:  kubectl apply -k monitoring/grafana
+# (scripts/install.sh and scripts/upgrade.sh do this for you).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: monitoring
+generatorOptions:
+  # A stable name, so re-applying updates the dashboard in place.
+  disableNameSuffixHash: true
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: netscope-monitoring
+configMapGenerator:
+  - name: netscope-autoscaling-dashboard
+    files:
+      - dashboards/netscope-autoscaling.json
