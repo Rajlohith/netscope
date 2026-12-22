@@ -12,8 +12,6 @@
 
 NetScope analyses **capture files that users upload** (PCAP and PCAPNG). It does not sniff live interfaces.
 
----
-
 ## Table of Contents
 
 - [Overview](#overview)
@@ -54,6 +52,7 @@ NetScope analyses **capture files that users upload** (PCAP and PCAPNG). It does
   - [Autoscaling and load testing](#autoscaling-and-load-testing)
   - [Kubernetes scope and limits](#kubernetes-scope-and-limits)
 - [Ansible Automation](#ansible-automation)
+- [CI/CD](#cicd)
 - [Monitoring (Prometheus and Grafana)](#monitoring-prometheus-and-grafana)
 - [Interactive Autoscaling Demo](#interactive-autoscaling-demo)
 - [Configuration Reference](#configuration-reference)
@@ -63,8 +62,6 @@ NetScope analyses **capture files that users upload** (PCAP and PCAPNG). It does
 - [Limitations and Interpretation Notes](#limitations-and-interpretation-notes)
 - [Contributing](#contributing)
 - [License](#license)
-
----
 
 ## Overview
 
@@ -85,7 +82,6 @@ The platform deliberately separates six concerns:
 
 Phase 4 does not re-read the capture. Its trackers run in the **same single pass** as the flow tracker and statistics accumulator, reusing the flow identifiers and retransmission flags that pass already produced.
 
----
 
 ## Capabilities
 
@@ -281,7 +277,6 @@ Reports are generated on demand for **completed** captures, sent with `Cache-Con
 - **CSV** (`GET /captures/<id>/export/<kind>.csv`): `packets` and `flows` honour the same filters as their list endpoints; the other kinds are listed in the [API reference](#reports-and-exports). Cells that a spreadsheet could read as formulas (starting `=`, `+`, `-`, `@`, tab or carriage return) are prefixed with an apostrophe.
 - **In the interface**, the capture page's *Reports* menu offers the PDF and the five base CSVs (packets, flows, protocols, performance, traffic over time). The TCP, DNS and Traffic pages add *Export CSV* buttons for TCP connections, DNS transactions, top talkers and traffic direction. Other advanced CSV kinds are available through the API only.
 
----
 
 ## Technology Stack
 
@@ -316,7 +311,6 @@ Versions are the constraints declared in `pyproject.toml` and `frontend/package.
 
 > The repository refers to the broker as Redis (the setting is named `NETSCOPE_REDIS_URL` and the client is `redis`). Valkey is wire-compatible with the Redis protocol, so a Valkey server is addressed through the same `redis://` URL. The PostgreSQL 18 and Valkey versions used in the instructions below describe the development environment this guide targets; the repository itself does not pin server versions.
 
----
 
 ## Architecture
 
@@ -469,8 +463,6 @@ flowchart TD
 
 Tables hanging off a capture reference `captures.id` with `ON DELETE CASCADE`. The schema is managed by three Alembic migrations in `backend/migrations/versions/`: users and captures; packets, flows and analysis results; and Phase 4 network intelligence.
 
----
-
 ## Repository Structure
 
 ```text
@@ -543,8 +535,6 @@ netscope/
 └── docs/
     └── phase4-network-intelligence.md   # Phase 4 metric definitions and limitations
 ```
-
----
 
 ## Installation and Local Development
 
@@ -668,8 +658,6 @@ npm --prefix frontend run dev
 Open <http://localhost:5173>. Vite proxies `/api` to `http://127.0.0.1:5000` (override with `VITE_DEV_PROXY_TARGET`). Because the browser only talks to Vite, requests stay same-origin and session cookies and CSRF work as in production. Optional Vite settings go in `frontend/.env.local` (see `frontend/.env.example`). `npm --prefix frontend run preview` serves the production build on port 4173 with the same proxy.
 
 If `frontend/dist` is missing, Flask answers `503` with the build command instead of the app.
-
----
 
 ## Docker Deployment
 
@@ -975,8 +963,6 @@ Read these results with the following caveats, which [`k8s/README.md`](k8s/READM
 - `uploads-pvc` is `ReadWriteOnce`, which works on a single node. Spreading web replicas across several nodes would need `ReadWriteMany` storage.
 - `kubectl delete namespace netscope` removes the PersistentVolumeClaims and therefore the database and uploaded captures (unless your StorageClass retains the volumes). Back up first.
 
----
-
 ## Ansible Automation
 
 The `ansible/` directory automates the Kubernetes deployment above for a **local Minikube cluster**. Instead of typing the `kubectl` sequence by hand, three playbooks check the environment, apply the manifests from `k8s/` in dependency order, and report the result. Ansible runs against `localhost` only; remote or SSH-based deployment is not implemented.
@@ -1009,7 +995,11 @@ Things to know before using them:
 - The earlier version was run with Ansible Core 2.22.0, kubectl 1.37.2 and Minikube 1.38.1 on Fedora Linux; see [`VALIDATION.md`](VALIDATION.md) for the current one.
 - `./demo.sh` runs the three playbooks, exposes the web Service as a NodePort, verifies monitoring and opens the interactive autoscaling demo (see [Interactive Autoscaling Demo](#interactive-autoscaling-demo)).
 
----
+
+## CI/CD
+
+- `.github/workflows/ci-cd.yml` runs on pull requests and pushes to `main`: tests, image build, Ansible deployment to a temporary Minikube cluster and a health check. On `main`, the tested image is published to `ghcr.io/<owner>/<repo>` with the commit SHA and `latest` tags. It does not deploy to a persistent cluster.
+
 
 ## Monitoring (Prometheus and Grafana)
 
@@ -1059,8 +1049,6 @@ python3 -m venv .venv-locust && .venv-locust/bin/pip install locust
 **Limitations.** The load test requests only `GET /api/v1/health`, so it shows autoscaling, not application performance. In the earlier Phase 1 run about 21% of requests failed for a reason that was never established; the panel reports failures as measured and does not hide them. Locust through the NodePort spreads traffic across pods, unlike `kubectl port-forward`. Prometheus keeps no history across pod restarts.
 
 Short presentation steps are in [`demo/PRESENTATION.md`](demo/PRESENTATION.md). How this was tested, and what was **not** tested on a real Minikube cluster, is in [`VALIDATION.md`](VALIDATION.md). Run the sandbox tests with `python3 -m unittest discover -s demo/tests` and `demo/tests/e2e_demo_sh.sh`.
-
----
 
 ## Configuration Reference
 
@@ -1188,8 +1176,6 @@ These routes return `409` with `"reason": "analytics_unavailable"` for captures 
 
 Any non-`/api` path that is not a real file returns `index.html` so client-side routes survive a reload. Unclaimed `/api/...` paths return a JSON `404`.
 
----
-
 ## Testing and Validation
 
 ```bash
@@ -1213,8 +1199,6 @@ uv run playwright install chromium     # once; or set NETSCOPE_CHROMIUM_PATH
 uv run pytest tests/e2e
 ```
 
----
-
 ## Operational Notes
 
 - **Two process types.** The web process (Flask) and one or more Celery workers must share the database, the broker and, because the worker reads uploaded files from disk, the upload folder. If web and worker run on different machines, `NETSCOPE_UPLOAD_FOLDER` must point at storage both can reach.
@@ -1222,8 +1206,6 @@ uv run pytest tests/e2e
 - **Resource use.** Analysis speed is bounded by Scapy's dissection. Memory grows with the number of distinct flows, connections, DNS transactions and addresses, not with packet count. Size `NETSCOPE_MAX_UPLOAD_BYTES` and `NETSCOPE_MAX_PACKETS` for your hardware, and give workers enough time for your largest expected capture.
 - **Uploads and secrets.** Capture files are stored under the upload folder and are git-ignored (`*.pcap`, `*.pcapng`, `instance/`). `.env` files are git-ignored; never commit credentials. Treat uploaded captures as sensitive data.
 - **Progress.** While a capture is `processing`, `packet_count` advances after every stored batch, so progress is a packet count, not a percentage (the total is unknown until the file has been read).
-
----
 
 ## Limitations and Interpretation Notes
 
