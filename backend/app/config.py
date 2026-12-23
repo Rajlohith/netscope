@@ -93,7 +93,8 @@ class Config:
 
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
-    SESSION_COOKIE_SECURE = True
+    # Set to "false" only when serving over plain HTTP (the local Minikube demo).
+    SESSION_COOKIE_SECURE = os.environ.get("NETSCOPE_COOKIE_SECURE", "true").lower() != "false"
 
 
 class DevelopmentConfig(Config):

@@ -5,6 +5,7 @@ metadata:
   namespace: netscope
 data:
   NETSCOPE_ENV: "production"
+  NETSCOPE_COOKIE_SECURE: "false"
   NETSCOPE_UPLOAD_FOLDER: "/data/uploads"
   NETSCOPE_FRONTEND_DIST: "/app/frontend/dist"
   NETSCOPE_REDIS_URL: "redis://valkey:6379/0"
