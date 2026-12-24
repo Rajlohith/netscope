@@ -6,7 +6,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config
+from . import config, metrics
 from .config import ValidationError
 from .runner import Busy, DemoRunner
 
@@ -15,6 +15,8 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/data": ("data.html", "text/html; charset=utf-8"),
+    "/static/data.js": ("data.js", "text/javascript; charset=utf-8"),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_BODY = 4096
@@ -92,6 +94,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self._json(500, {"error": f"Missing static file {name}."})
         elif path == "/api/state":
             self._json(200, self.server.runner.snapshot())
+        elif path == "/api/metrics":
+            self._json(200, metrics.collect())
         elif path == "/api/config":
             self._json(
                 200,

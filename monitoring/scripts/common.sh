@@ -117,7 +117,7 @@ EOT
 
 GRAFANA_DASHBOARD_UID="netscope-autoscaling"
 GRAFANA_DASHBOARD_SLUG="netscope-kubernetes-autoscaling"
-GRAFANA_DASHBOARD_QUERY="from=now-5m&to=now&timezone=browser&refresh=5s"
+GRAFANA_DASHBOARD_QUERY="from=now-30m&to=now&timezone=browser&refresh=5s"
 GRAFANA_LOCAL_PORT_DEFAULT=3000
 
 # The exact URL opened in the browser. Grafana is reached only through a

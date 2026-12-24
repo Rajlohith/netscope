@@ -12,8 +12,8 @@
 2. *Grafana tab:* point out the panels: CPU per pod, HPA desired and current replicas, available pods. One pod, low CPU. It refreshes every 5 s and needs no login.
 3. *Control Panel tab:* choose **Normal** (50 users, 5 per second, 2 minutes, up to 5 pods, 50% CPU target). Mention that the replica slider only sets the HPA *maximum*; the HPA decides the actual count.
 4. Press **Start Demo**. Switch to Grafana: CPU climbs above the target, desired replicas step up, current and available follow as pods start. Switch back to show requests per second, totals and the status changing to Scaling Up.
-5. When the load ends the status becomes **Scaling Down**. Kubernetes waits a 5-minute stabilisation window before removing pods, so this is a good moment for questions. (**Stop Load Test** ends the load early.)
-6. The terminal prints the results and the script exits by itself once the HPA is back at one pod and the original HPA settings are restored.
+5. When the load ends the status becomes **Scaling Down**. Pods are removed once CPU has stayed low for about 30 seconds, so this is a good moment for questions. (**Stop Load Test** ends the load early.)
+6. The terminal prints the results. The panel, graphs and data page stay open for 5 more minutes; press Ctrl+C to stop sooner.
 
 **If something goes wrong**
 

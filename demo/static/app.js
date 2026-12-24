@@ -49,8 +49,8 @@
     updateSummary();
   }
   function describe(v) {
-    return v.users + " users, " + v.spawn_rate + "/s spawn, " + v.duration + " s, max " +
-      v.max_replicas + " pods, CPU target " + v.cpu_target + "%";
+    return v.users + " users, " + v.spawn_rate + "/s spawn, " + v.duration + " s, pods " +
+      v.min_replicas + "-" + v.max_replicas + ", CPU target " + v.cpu_target + "%";
   }
   function updateSummary() {
     var applied = last && last.config && last.busy ? last.config : null;
@@ -102,7 +102,7 @@
     }
 
     // Controls: locked while a test is running (or the demo has finished).
-    var locked = s.busy || s.status === "Completed";
+    var locked = s.busy || (s.status === "Completed" && !s.can_start);
     KEYS.forEach(function (k) { $("s-" + k).disabled = locked; });
     document.querySelectorAll("[data-preset]").forEach(function (b) { b.disabled = locked; });
     $("btn-start").disabled = !s.can_start;
@@ -124,7 +124,7 @@
         ["Requests per second", "average " + r.average_rps + ", peak " + r.peak_rps],
         ["Peak replicas", r.peak_replicas],
         ["First scale-up", r.first_scale_up_s == null ? "not observed" : r.first_scale_up_s + " s after load started"],
-        ["Scale-down", r.scale_down_s == null ? "n/a" : "back to 1 replica " + r.scale_down_s + " s after load stopped"],
+        ["Scale-down", r.scale_down_s == null ? "n/a" : "back to " + r.settings.min_replicas + " pod(s) " + r.scale_down_s + " s after load stopped"],
         ["Original HPA settings", r.hpa_restored ? "restored" : "NOT restored"]
       ].forEach(function (kv) {
         var dt = document.createElement("dt"), dd = document.createElement("dd");

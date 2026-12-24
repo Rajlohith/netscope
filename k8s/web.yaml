@@ -97,13 +97,13 @@ spec:
             httpGet:
               path: /api/v1/health
               port: http
-            periodSeconds: 5
-            failureThreshold: 30
+            periodSeconds: 2
+            failureThreshold: 75
           readinessProbe:
             httpGet:
               path: /api/v1/health
               port: http
-            periodSeconds: 5
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /api/v1/health

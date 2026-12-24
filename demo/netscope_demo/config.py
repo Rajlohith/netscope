@@ -34,15 +34,16 @@ PARAMS: tuple[Param, ...] = (
     Param("users", "Simulated users", 1, 200, 50, "users"),
     Param("spawn_rate", "Spawn rate", 1, 20, 5, "users per second"),
     Param("duration", "Test duration", 30, 300, 120, "seconds"),
-    Param("max_replicas", "Maximum web replicas", 1, 5, 5, "pods"),
+    Param("min_replicas", "Minimum web pods", 1, 10, 1, "pods"),
+    Param("max_replicas", "Maximum web pods", 1, 10, 5, "pods"),
     Param("cpu_target", "HPA CPU target", 20, 100, 50, "percent"),
 )
 PARAM_BY_KEY = {p.key: p for p in PARAMS}
 
 PRESETS: dict[str, dict[str, int]] = {
-    "light": {"users": 20, "spawn_rate": 2, "duration": 90, "max_replicas": 3, "cpu_target": 50},
+    "light": {"min_replicas": 1, "users": 20, "spawn_rate": 2, "duration": 90, "max_replicas": 3, "cpu_target": 50},
     "normal": {p.key: p.default for p in PARAMS},
-    "heavy": {"users": 150, "spawn_rate": 15, "duration": 180, "max_replicas": 5, "cpu_target": 40},
+    "heavy": {"min_replicas": 1, "users": 150, "spawn_rate": 15, "duration": 180, "max_replicas": 5, "cpu_target": 40},
 }
 
 
@@ -88,6 +89,9 @@ def validate_params(raw: object) -> dict[str, int]:
             errors[str(key)] = "Unknown parameter."
     for p in PARAMS:
         if p.key not in raw:
+            if p.key == "min_replicas":  # optional: defaults to 1
+                clean[p.key] = p.default
+                continue
             errors[p.key] = "Missing."
             continue
         value = raw[p.key]
@@ -98,6 +102,8 @@ def validate_params(raw: object) -> dict[str, int]:
             errors[p.key] = f"{p.label} must be between {p.minimum} and {p.maximum} {p.unit}."
             continue
         clean[p.key] = value
+    if not errors and clean["min_replicas"] > clean["max_replicas"]:
+        errors["min_replicas"] = "Minimum web pods cannot exceed maximum web pods."
     if errors:
         raise ValidationError(errors)
     return clean

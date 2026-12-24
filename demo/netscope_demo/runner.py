@@ -177,7 +177,7 @@ class DemoRunner:
                 "message": self.message,
                 "error": self.error,
                 "busy": busy,
-                "can_start": not busy and self.status != COMPLETED,
+                "can_start": not busy,
                 "can_stop": self.status in LOAD_STATES or (
                     self.status == SCALING_DOWN and self._proc_alive()
                 ),
@@ -229,11 +229,13 @@ class DemoRunner:
         # or kill -9 can still be repaired on the next start.
         state = {
             "original": {
+                "min_replicas": current.hpa_min,
                 "max_replicas": current.hpa_max,
                 "cpu_target": current.cpu_target,
                 "metric_index": current.metric_index,
             },
             "applied": {
+                "min_replicas": params["min_replicas"],
                 "max_replicas": params["max_replicas"],
                 "cpu_target": params["cpu_target"],
             },
@@ -245,9 +247,11 @@ class DemoRunner:
             f"Saved HPA settings (max {current.hpa_max}, CPU target {current.cpu_target}%); "
             f"applying max {params['max_replicas']}, CPU target {params['cpu_target']}%"
         )
-        self.kube.patch_hpa(params["max_replicas"], params["cpu_target"], current.metric_index)
+        self.kube.patch_hpa(
+            params["max_replicas"], params["cpu_target"], current.metric_index, params["min_replicas"]
+        )
         live = self._cluster(0)
-        if live.hpa_max != params["max_replicas"] or live.cpu_target != params["cpu_target"]:
+        if live.hpa_min != params["min_replicas"] or live.hpa_max != params["max_replicas"] or live.cpu_target != params["cpu_target"]:
             raise DemoError("The HPA did not accept the selected settings.")
 
     def restore_hpa(self, *, only_if_unchanged: bool = False) -> bool | None:
@@ -262,10 +266,12 @@ class DemoRunner:
         except KubectlError as exc:
             self._event(f"Could not read the HPA to restore it: {exc}")
             return False
-        already = live.hpa_max == orig["max_replicas"] and live.cpu_target == orig["cpu_target"]
+        orig_min = orig.get("min_replicas", live.hpa_min)
+        applied_min = applied.get("min_replicas", live.hpa_min)
+        already = live.hpa_min == orig_min and live.hpa_max == orig["max_replicas"] and live.cpu_target == orig["cpu_target"]
         if not already:
             if only_if_unchanged and (
-                live.hpa_max != applied["max_replicas"] or live.cpu_target != applied["cpu_target"]
+                live.hpa_min != applied_min or live.hpa_max != applied["max_replicas"] or live.cpu_target != applied["cpu_target"]
             ):
                 self._event("HPA settings were changed by someone else; leaving them alone.")
                 state["restored"] = True
@@ -273,12 +279,12 @@ class DemoRunner:
                 return None
             idx = live.metric_index if live.metric_index is not None else orig["metric_index"]
             try:
-                self.kube.patch_hpa(orig["max_replicas"], orig["cpu_target"], idx)
+                self.kube.patch_hpa(orig["max_replicas"], orig["cpu_target"], idx, orig_min)
                 live = self._cluster(0)
             except KubectlError as exc:
                 self._event(f"HPA restore failed: {exc}")
                 return False
-            if live.hpa_max != orig["max_replicas"] or live.cpu_target != orig["cpu_target"]:
+            if live.hpa_min != orig_min or live.hpa_max != orig["max_replicas"] or live.cpu_target != orig["cpu_target"]:
                 self._event("HPA restore could not be verified.")
                 return False
         state["restored"] = True
@@ -366,8 +372,6 @@ class DemoRunner:
         with self._lock:
             if self.status in BUSY_STATES:
                 raise Busy(f"A demo is already running (state: {self.status}).")
-            if self.status == COMPLETED:
-                raise Busy("The demo already completed. Run ./demo.sh again for another run.")
             self.params = params
             self.results = None
             self.error = None
@@ -437,7 +441,8 @@ class DemoRunner:
                 raise DemoError(f"Lost contact with the cluster: {exc}") from exc
             return None
 
-    def _wait_until_settled(self, timeout: float, what: str, *, cancellable: bool) -> float:
+    def _wait_until_settled(self, timeout: float, what: str, *, cancellable: bool,
+                            replicas: int = config.BASELINE_REPLICAS) -> float:
         """Wait for desired == current == ready == 1. Returns seconds waited; raises
         DemoError on timeout. Never waits longer than `timeout`."""
         started = time.monotonic()
@@ -447,7 +452,7 @@ class DemoRunner:
             self._check_cancel(allow_stop=cancellable)
             state = self._fresh_cluster(failures)
             waited = time.monotonic() - started
-            if state is not None and state.settled_at(config.BASELINE_REPLICAS):
+            if state is not None and state.settled_at(replicas):
                 return waited
             if waited >= timeout:
                 seen = (
@@ -494,7 +499,8 @@ class DemoRunner:
             self._event("Cluster and application are reachable")
 
             # 2. Begin from one replica, so the scale-up is visible. The HPA does this itself.
-            if not current.settled_at(config.BASELINE_REPLICAS):
+            if (not current.settled_at(config.BASELINE_REPLICAS)
+                    and current.hpa_current > params["min_replicas"]):
                 self._set(
                     PREPARING,
                     "Waiting for the HPA to return to 1 replica before the test "
@@ -524,11 +530,11 @@ class DemoRunner:
             self._read_progress()
             self._set(
                 SCALING_DOWN,
-                "Load stopped. Waiting for the HPA to return to 1 replica "
-                "(Kubernetes waits a 5-minute stabilisation window by default).",
+                "Load stopped. Waiting for the HPA to return to the minimum pod count "
+                "(scale-down starts after about 30 seconds of low CPU).",
             )
             scale_down_s = self._wait_until_settled(
-                self.scale_down_timeout, "Scale-down", cancellable=False
+                self.scale_down_timeout, "Scale-down", cancellable=False, replicas=params["min_replicas"]
             )
             self._event(f"Scale-down complete after {int(scale_down_s)} s")
         except _Cancelled:
@@ -556,7 +562,7 @@ class DemoRunner:
             if state is not None:
                 stats["peak_replicas"] = max(stats["peak_replicas"], state.hpa_current, state.ready_replicas)
                 stats["peak_cpu"] = max(stats["peak_cpu"], state.cpu_utilization or 0)
-                if state.hpa_desired > 1 and stats["first_scale_up_s"] is None:
+                if state.hpa_desired > params["min_replicas"] and stats["first_scale_up_s"] is None:
                     stats["first_scale_up_s"] = round(time.monotonic() - stats["load_started_mono"], 1)
                     self._event(f"HPA scaling up: desired {state.hpa_desired}")
                 if state.hpa_desired < state.hpa_current:
@@ -629,7 +635,7 @@ class DemoRunner:
                 self.results = results
                 self.error = None
                 self.completed_at = time.monotonic()
-                self.message = "Demo completed: NetScope scaled up under load and back down to 1 replica."
+                self.message = "Demo completed: NetScope load test and scale-down finished."
                 self.status = COMPLETED
                 self._event("Status: Completed")
                 try:

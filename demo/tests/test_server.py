@@ -65,7 +65,7 @@ class ServerTests(unittest.TestCase):
     def test_config_endpoint_matches_spec(self):
         st, body, _ = self.req("GET", "/api/config")
         self.assertEqual(st, 200)
-        self.assertEqual([p["key"] for p in body["params"]], ["users", "spawn_rate", "duration", "max_replicas", "cpu_target"])
+        self.assertEqual([p["key"] for p in body["params"]], ["users", "spawn_rate", "duration", "min_replicas", "max_replicas", "cpu_target"])
         self.assertEqual(body["defaults"]["duration"], 120)
 
     def test_state_has_all_display_fields(self):
@@ -104,7 +104,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/stop", {}, origin)[0], 409)
         st, body, _ = self.req("POST", "/api/start", P, origin)
         self.assertEqual(st, 202)
-        self.assertEqual(body["config"], P)
+        self.assertEqual(body["config"], {"min_replicas": 1, **P})
         wait_for(lambda: self.env.runner.snapshot()["load"]["total_requests"] > 50)
         st, body, _ = self.req("GET", "/api/state")
         self.assertTrue(body["busy"])

@@ -138,7 +138,7 @@ class Kubectl:
         items = data.get("items") if data.get("kind") == "List" else [data]
         return parse_cluster(items or [])
 
-    def patch_hpa(self, max_replicas: int, cpu_target: int, metric_index: int) -> None:
+    def patch_hpa(self, max_replicas: int, cpu_target: int, metric_index: int, min_replicas: int | None = None) -> None:
         """Set maxReplicas and the CPU utilisation target with a guarded JSON patch."""
         ops = [
             {"op": "test", "path": f"/spec/metrics/{metric_index}/resource/name", "value": "cpu"},
@@ -149,6 +149,8 @@ class Kubectl:
                 "value": int(cpu_target),
             },
         ]
+        if min_replicas is not None:
+            ops.append({"op": "replace", "path": "/spec/minReplicas", "value": int(min_replicas)})
         self.run(
             "patch", f"hpa/{HPA}", "-n", NAMESPACE, "--type", "json", "-p", json.dumps(ops)
         )

@@ -5,12 +5,14 @@
 # verifies (or installs) the Prometheus + Grafana stack, opens three browser
 # tabs (NetScope, the Grafana autoscaling dashboard, the Demo Control Panel) and
 # then waits while you configure and start the load test in the control panel.
-# The script exits by itself once the HPA has scaled back down to one replica.
+# After the pods are back to the minimum, everything stays open for 5 more minutes.
+# Press Ctrl+C to stop sooner.
+# Minikube and Metrics Server are started automatically if needed.
 #
 # Optional environment variables:
 #   NETSCOPE_DEMO_NO_BROWSER=1    print the URLs instead of opening a browser
 #   NETSCOPE_DEMO_PORT=8765       control panel port
-#   NETSCOPE_DEMO_EXIT_GRACE=30   seconds the panel stays open after the results
+#   NETSCOPE_DEMO_EXIT_GRACE=30   close this many seconds after a run (default 300; 0: stay open until Ctrl+C)
 #   NETSCOPE_LOCUST=/path/locust  Locust executable (default: .venv-locust/bin/locust, then PATH)
 set -Eeuo pipefail
 
@@ -24,6 +26,9 @@ RUNTIME="${NETSCOPE_DEMO_RUNTIME:-$ROOT/.demo-runtime}"
 PANEL_PORT="${NETSCOPE_DEMO_PORT:-8765}"
 PANEL_URL="http://127.0.0.1:${PANEL_PORT}"
 GRAFANA_PORT=3000
+PROM_PORT=9090
+PROM_PID=""
+export NETSCOPE_DEMO_EXIT_GRACE="${NETSCOPE_DEMO_EXIT_GRACE:-300}"
 
 # Shared helpers and pinned monitoring settings (log/ok/fail/die, require_context,
 # metrics_api_available, grafana_dashboard_url, check_grafana_anonymous, ...).
@@ -72,6 +77,7 @@ cleanup() {
   if [[ -n "$PANEL_PID" && -f "$RUNTIME/hpa-original.json" ]]; then
     python3 "$ROOT/demo/control_panel.py" --recover >/dev/null 2>&1
   fi
+  [[ -n "$PROM_PID" ]] && kill "$PROM_PID" 2>/dev/null
   if $GF_OWNED && [[ -n "$GF_PID" ]]; then
     kill "$GF_PID" 2>/dev/null
     wait "$GF_PID" 2>/dev/null
@@ -142,11 +148,32 @@ mkdir -p "$RUNTIME"
 # ------------------------------------------------------- 2. cluster
 
 step "2/9" "Checking Kubernetes and Metrics Server..."
-[[ "$(minikube status -f '{{.Host}}' 2>/dev/null || true)" == "Running" ]] ||
-  die "Minikube is not running. Run: minikube start"
+if [[ "$(minikube status -f '{{.Host}}' 2>/dev/null || true)" != "Running" ]]; then
+  echo "Minikube is not running; starting it (this can take a few minutes)..."
+  minikube start || die "minikube start failed (is Docker running?)"
+fi
 require_context
 kubectl get nodes
-metrics_api_available || die "Metrics are unavailable (the HPA needs them). Run: minikube addons enable metrics-server"
+if ! metrics_api_available; then
+  echo "Enabling the metrics-server addon (the HPA needs it)..."
+  minikube addons enable metrics-server || die "Could not enable metrics-server"
+  for _ in $(seq 1 36); do
+    metrics_api_available && break
+    sleep 5
+  done
+  metrics_api_available || die "Metrics are still unavailable after 3 minutes. Run demo.sh again."
+fi
+# Minikube samples CPU every 60 s by default; 15 s lets the HPA react sooner.
+ms="$(kubectl get deploy metrics-server -n kube-system -o yaml 2>/dev/null || true)"
+if grep -q -- '--metric-resolution=60s' <<<"$ms"; then
+  sed 's/--metric-resolution=60s/--metric-resolution=15s/' <<<"$ms" | kubectl replace -f - ||
+    warn "Could not speed up Metrics Server; scaling will react more slowly"
+  kubectl rollout status deploy/metrics-server -n kube-system --timeout=120s || true
+  for _ in $(seq 1 24); do
+    metrics_api_available && break
+    sleep 5
+  done
+fi
 ok "Metrics Server is serving the Kubernetes Metrics API"
 
 # ------------------------------------------------------- 3. Ansible
@@ -252,6 +279,18 @@ echo "Checking that the dashboard URL opens without a login prompt..."
 check_grafana_anonymous "http://localhost:$GRAFANA_PORT" ||
   die "Grafana anonymous Viewer access check failed (see above). Re-run monitoring/scripts/install.sh."
 
+# Prometheus, for the "Collected data" tab. Optional: the demo works without it.
+start_prom_forward() {
+  kubectl port-forward --address 127.0.0.1 -n "$MONITORING_NAMESPACE" "svc/${RELEASE_NAME}-prometheus" "$PROM_PORT:9090" \
+    >>"$RUNTIME/port-forward.log" 2>&1 &
+  PROM_PID=$!
+}
+if port_in_use "$PROM_PORT"; then
+  warn "Port $PROM_PORT is already in use; assuming it is Prometheus"
+else
+  start_prom_forward
+fi
+
 # ------------------------------------------------------- 7. control panel
 
 step "7/9" "Starting the Demo Control Panel..."
@@ -272,6 +311,7 @@ step "8/9" "Opening the browser tabs..."
 open_url "$APP_URL"
 open_url "$DASHBOARD_URL"
 open_url "$PANEL_URL"
+open_url "$PANEL_URL/data"
 
 # ------------------------------------------------------- 9. wait
 
@@ -280,8 +320,9 @@ cat <<EOT
 
   1. In the Demo Control Panel ($PANEL_URL) choose a preset or the sliders.
   2. Press Start Demo and watch the Grafana tab: CPU rises, the HPA adds pods.
-  3. When the load stops the HPA scales back down; this window then prints the
-     results and exits by itself. Press Ctrl+C at any time to stop cleanly.
+  3. After scale-down, everything stays open for $NETSCOPE_DEMO_EXIT_GRACE more seconds (0 = until Ctrl+C).
+     Collected data: $PANEL_URL/data
+     Press Ctrl+C here to stop sooner.
 
 EOT
 
@@ -290,6 +331,9 @@ while kill -0 "$PANEL_PID" 2>/dev/null; do
   if $GF_OWNED && ! kill -0 "$GF_PID" 2>/dev/null; then
     warn "Grafana port-forward stopped; restarting it"
     start_grafana_forward
+  fi
+  if [[ -n "$PROM_PID" ]] && ! kill -0 "$PROM_PID" 2>/dev/null; then
+    start_prom_forward
   fi
   sleep 3 &
   wait $! 2>/dev/null || true

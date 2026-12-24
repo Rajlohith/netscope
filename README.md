@@ -55,12 +55,8 @@ NetScope analyses **capture files that users upload** (PCAP and PCAPNG). It does
 - [CI/CD](#cicd)
 - [Monitoring (Prometheus and Grafana)](#monitoring-prometheus-and-grafana)
 - [Interactive Autoscaling Demo](#interactive-autoscaling-demo)
-- [Configuration Reference](#configuration-reference)
-- [API Reference](#api-reference)
 - [Testing and Validation](#testing-and-validation)
-- [Operational Notes](#operational-notes)
 - [Limitations and Interpretation Notes](#limitations-and-interpretation-notes)
-- [Contributing](#contributing)
 - [License](#license)
 
 ## Overview
@@ -244,7 +240,7 @@ Sixteen explainable threshold rules run over measures NetScope already computed.
 | TCP resets | `high_reset_rate`, `reset_source_host` |
 | DNS | `dns_nxdomain_burst`, `dns_long_names`, `dns_many_subdomains` |
 
-Every finding records the rule, severity (`info`, `low`, `medium`, `high`), a description, a **reason** (measured value against threshold), evidence, affected addresses and flows, supporting packet numbers, and the thresholds in force. Thresholds can be overridden with `NETSCOPE_ANOMALY_THRESHOLDS` (see [Configuration Reference](#configuration-reference)). A finding is a heuristic indicator and **not** proof of malicious activity: busy servers, administrator-run scanners, misconfigured clients and legitimate bursts all trigger these rules.
+Every finding records the rule, severity (`info`, `low`, `medium`, `high`), a description, a **reason** (measured value against threshold), evidence, affected addresses and flows, supporting packet numbers, and the thresholds in force. Thresholds can be overridden with `NETSCOPE_ANOMALY_THRESHOLDS` (see `backend/app/config.py`). A finding is a heuristic indicator and **not** proof of malicious activity: busy servers, administrator-run scanners, misconfigured clients and legitimate bursts all trigger these rules.
 
 > **Interface coverage.** The Vue interface presents TCP, DNS and traffic intelligence. Loss indicators and window details appear per connection in the TCP connection detail panel. **Anomaly findings, aggregate loss-indicator lists and window summaries are exposed through the API, CSV exports and the PDF report, not as dedicated pages.**
 
@@ -783,7 +779,7 @@ openssl rand -base64 48
 | `NETSCOPE_ENV` | Defaults to `development`. With `production`, a secret key is mandatory and the session cookie is marked `Secure`, so sign-in is intended to work over HTTPS; some browsers will not send a `Secure` cookie over plain `http://localhost:8000`. |
 | `NETSCOPE_UPLOAD_FOLDER`, `NETSCOPE_FRONTEND_DIST` | Already set by the image to `/data/uploads` and `/app/frontend/dist`. |
 
-All other variables are described in the [Configuration Reference](#configuration-reference).
+All other variables are listed in `.env.example` and `backend/app/config.py`.
 
 > **Warning: protect your secrets.** `.env` holds `NETSCOPE_SECRET_KEY` and database credentials. Never commit it (it is git-ignored) and never paste its contents into issues, logs or screenshots. Anyone who knows the secret key can forge session cookies. Only `.env.example` belongs in version control, and it must never contain a real key. `.dockerignore` keeps `.env` files out of the image build context.
 
@@ -1022,159 +1018,59 @@ The Grafana password is generated with `openssl`, kept in a Kubernetes Secret an
 
 ## Interactive Autoscaling Demo
 
-`./demo.sh` is a one-command, browser-driven demonstration that NetScope's web tier scales with load. You pick the load in a small control panel, press **Start Demo**, and watch the Horizontal Pod Autoscaler (HPA) add pods in Grafana and then remove them.
-
 ```bash
 ./demo.sh
 ```
 
-**One-time setup** (on Fedora or any Linux): Docker, Minikube (running, with `minikube addons enable metrics-server`), `kubectl`, Helm, Ansible, `jq`, `openssl`, `curl`, Python 3, the `netscope:local` image loaded into Minikube and the `netscope-secrets` Secret (see [Ansible Automation](#ansible-automation)), and Locust in its own environment:
+The script starts Minikube and enables Metrics Server if needed, deploys NetScope and the monitoring stack, and opens NetScope, the Grafana dashboard, the control panel (`http://127.0.0.1:8765`) and the collected data page (`http://127.0.0.1:8765/data`). Docker must already be running, and Locust installed once:
 
 ```bash
 python3 -m venv .venv-locust && .venv-locust/bin/pip install locust
 ```
 
-**What `demo.sh` does, in order:** checks the tools, Minikube, the `minikube` kubectl context and Metrics Server; runs the Ansible playbooks with the explicit local inventory (`ansible/inventory.ini`); verifies the Phase 2 monitoring stack and installs or upgrades it only if the Helm release, the pinned chart version or Grafana's anonymous-Viewer setting is missing, then runs `monitoring/scripts/verify.sh`; makes the web Service a NodePort and reads the Minikube IP and NodePort at run time; starts the Grafana port-forward on `127.0.0.1:3000` and confirms the dashboard URL opens without a login redirect; starts the control panel on `http://127.0.0.1:8765`; opens three browser tabs (NetScope, the Grafana dashboard, the control panel). No further terminal commands are needed.
+After the pods are back to the minimum, everything stays open for 5 more minutes, and you can start another run from the panel. Press `Ctrl+C` to stop sooner, or run `NETSCOPE_DEMO_EXIT_GRACE=0 ./demo.sh` to stay open until you do.
 
-**The control panel** has five sliders (simulated users 1 to 200, spawn rate 1 to 20 per second, duration 30 to 300 s, maximum web replicas 1 to 5, HPA CPU target 20 to 100%), presets (Light, Normal, Heavy), and the buttons **Start Demo**, **Stop Load Test** and **Restore Default Settings** (resets the sliders; defaults 50 / 5 / 120 / 5 / 50). It shows the selected configuration, users, requests per second, total and failed requests, elapsed time, the HPA's current and desired replicas, available pods, average CPU against the target, and the state: Preparing, Running, Scaling Up, Scaling Down, Completed or Failed. Sliders lock while a test runs, and any error is shown in the browser.
+### Dials
 
-**How a run works.** Start saves the HPA's current `maxReplicas` and CPU target (also to `.demo-runtime/hpa-original.json`), applies the selected two values, and starts Locust headlessly under the panel's supervision. The replica count is controlled **only by the HPA**: the slider sets the HPA maximum, and neither the panel nor `demo.sh` ever runs `kubectl scale` or edits the Deployment. If the cluster is not at one replica when you press Start, the panel first waits (at most 10 minutes) for the HPA to settle there. When the load ends (or you press **Stop Load Test**), the panel waits for the HPA to scale down, for at most 600 s, until `desiredReplicas == 1`, `currentReplicas == 1` and the Deployment's `readyReplicas == 1`; with Kubernetes' default 5-minute stabilisation window expect about 5 to 6 minutes. The original HPA settings are then restored, the results are shown in the browser and the terminal, and `demo.sh` exits after a short grace period (`NETSCOPE_DEMO_EXIT_GRACE`, default 30 s). If a run **fails** (for example Locust cannot start or the scale-down times out), the HPA settings are restored, the error is shown, and you can adjust and press Start Demo again.
-
-**Cleanup.** The control panel, Locust (own process group) and the port-forward are stopped on normal exit, on errors, on Ctrl+C and on SIGTERM; the HPA settings are restored first. If the panel was killed hard, the next start (or `python3 demo/control_panel.py --recover`) restores settings left behind, unless someone else has changed the HPA since. Logs and runtime files are in `.demo-runtime/` (git-ignored, never packaged).
-
-**Grafana.** Anonymous visitors get the Viewer role only (no Editor or Admin); the `admin` login still works with the password generated in Phase 2 (kept in `~/.config/netscope-monitoring/grafana-admin.env`; never in the repository or logs; show it with `monitoring/scripts/grafana-access.sh --show`). Grafana is reachable only through the `127.0.0.1` port-forward, not through a NodePort or an Ingress. Note that `localhost` in the URL is a name for your own machine; any local user on this computer can open it while the demo runs.
-
-**Options.** `NETSCOPE_DEMO_NO_BROWSER=1` prints the URLs instead of opening tabs; `NETSCOPE_DEMO_PORT`, `NETSCOPE_DEMO_EXIT_GRACE` and `NETSCOPE_LOCUST` are described at the top of `demo.sh`. Ports 3000 (Grafana) and 8765 (panel) must be free; an existing Grafana forward on 3000 is reused, not stopped.
-
-**Limitations.** The load test requests only `GET /api/v1/health`, so it shows autoscaling, not application performance. In the earlier Phase 1 run about 21% of requests failed for a reason that was never established; the panel reports failures as measured and does not hide them. Locust through the NodePort spreads traffic across pods, unlike `kubectl port-forward`. Prometheus keeps no history across pod restarts.
-
-Short presentation steps are in [`demo/PRESENTATION.md`](demo/PRESENTATION.md). How this was tested, and what was **not** tested on a real Minikube cluster, is in [`VALIDATION.md`](VALIDATION.md). Run the sandbox tests with `python3 -m unittest discover -s demo/tests` and `demo/tests/e2e_demo_sh.sh`.
-
-## Configuration Reference
-
-| Variable | Purpose | Required | Default | Example |
-|---|---|---|---|---|
-| `NETSCOPE_ENV` | `development`, `testing` or `production`. | No | `development` | `production` |
-| `NETSCOPE_SECRET_KEY` | Flask secret for sessions and CSRF. | **Yes in production**; optional in development | development uses an insecure built-in key; production has none | a long random string |
-| `NETSCOPE_DATABASE_URL` | SQLAlchemy database URL. | No | `postgresql+psycopg://netscope:netscope@localhost:5432/netscope` | `postgresql+psycopg://user:***@db-host:5432/netscope` |
-| `NETSCOPE_REDIS_URL` | Celery broker and result-backend URL (Valkey or Redis). | No | `redis://localhost:6379/0` | `redis://localhost:6379/0` |
-| `NETSCOPE_UPLOAD_FOLDER` | Where capture files are stored. | No | `backend/instance/uploads` | `/var/lib/netscope/uploads` |
-| `NETSCOPE_MAX_UPLOAD_BYTES` | Maximum upload size; also sets Flask's `MAX_CONTENT_LENGTH`. | No | `209715200` (200 MiB) | `104857600` |
-| `NETSCOPE_MAX_PACKETS` | Maximum packets per capture; larger captures fail analysis. | No | `2000000` | `500000` |
-| `NETSCOPE_PACKET_BATCH_SIZE` | Packets written to the database per batch (also the progress-update interval). | No | `5000` | `5000` |
-| `NETSCOPE_FRONTEND_DIST` | Directory of the built Vue app that Flask serves. | No | `frontend/dist` | `/srv/netscope/dist` |
-| `NETSCOPE_ANOMALY_THRESHOLDS` | JSON object overriding anomaly-rule thresholds; applied when a capture is analysed and validated at startup. | No | unset (built-in thresholds) | `{"port_scan_distinct_ports": 30}` |
-| `NETSCOPE_DNS_TIMEOUT_SECONDS` | Seconds a DNS query must stay unanswered, with the capture still running, to count as an inferred timeout. Must be positive. | No | `5` | `5` |
-
-Integer variables must parse as integers and an invalid value stops the application at startup. Production sets `SESSION_COOKIE_SECURE`, so serve it over HTTPS.
-
-**Test and frontend variables**
-
-| Variable | Used by | Purpose |
+| Dial | Range | Effect |
 |---|---|---|
-| `NETSCOPE_CHROMIUM_PATH` | `tests/e2e` | Use an existing Chromium or Chrome executable instead of Playwright's. |
-| `NETSCOPE_SHOTS` | `tests/e2e` | Directory for browser-test screenshots (default `/tmp/netscope-shots`). |
-| `VITE_DEV_PROXY_TARGET` | Vite dev and preview servers | Where `/api` is proxied (default `http://127.0.0.1:5000`). |
-| `VITE_API_BASE_URL` | Frontend build | API base URL (default `/api/v1`). A cross-origin value would need CORS on Flask, which the backend deliberately does not enable. |
+| Simulated users | 1–200 | Load sent by Locust |
+| Spawn rate | 1–20 | Users added per second |
+| Test duration | 30–300 s | Length of the load test |
+| Minimum web pods | 1–10 | Pods running even without load |
+| Maximum web pods | 1–10 | Upper limit for autoscaling |
+| HPA CPU target | 20–100 % | Lower values add pods sooner |
 
-**Anomaly threshold names** (defaults in parentheses; every value must be a positive number, and unknown names are rejected):
-`non_standard_port_min_packets` (1), `non_dns_on_dns_port_min_packets` (5), `udp_on_tcp_port_min_packets` (3), `high_volume_host_bytes` (100000000), `burst_peak_to_median_ratio` (10.0), `burst_min_peak_pps` (500.0), `burst_min_intervals` (10), `connection_rate_window_seconds` (10.0), `connection_rate_threshold` (100), `repeated_attempt_threshold` (5), `repeated_attempt_min_unsuccessful_ratio` (0.8), `port_scan_distinct_ports` (20), `horizontal_scan_distinct_hosts` (20), `dns_nxdomain_min_count` (20), `dns_nxdomain_min_ratio` (0.5), `dns_long_name_length` (60), `dns_long_label_length` (40), `dns_long_name_min_queries` (5), `dns_subdomain_unique_threshold` (50), `reset_rate_threshold` (0.10), `reset_min_packets` (20), `reset_host_threshold` (50), `concentration_share` (0.90), `concentration_min_hosts` (5), `concentration_min_bytes` (100000), `icmp_share` (0.30), `icmp_min_packets` (100).
+The dials apply when you press **Start Demo** and the original HPA settings are restored after the run. High pod counts need enough Minikube memory (each web pod requests 256 MiB), otherwise pods stay `Pending`.
 
----
+To change the pod limits by hand, outside a demo run:
 
-## API Reference
+```bash
+kubectl patch hpa netscope-web-hpa -n netscope -p '{"spec":{"minReplicas":3,"maxReplicas":8}}'
+kubectl get pods -n netscope -w
+```
 
-All routes are under `/api/v1`. Unless noted, routes require a signed-in session (`401` otherwise) and are scoped to the caller's own captures (`404` for anyone else's).
+Set `minReplicas` back to `1` when finished. To run only the panel, without `demo.sh`:
 
-**Conventions**
+```bash
+python3 demo/control_panel.py --app-url http://$(minikube ip):$(kubectl get svc netscope-web -n netscope -o jsonpath='{.spec.ports[0].nodePort}')
+```
 
-- **CSRF.** `POST` and `DELETE` requests need the `X-CSRFToken` header; fetch the token from `GET /auth/csrf`. The token is bound to the session, so fetch a fresh one after login, registration or logout.
-- **Errors** use one envelope: `{"error": {"code", "name", "message", ...}}`. Registration validation failures add an `errors` object keyed by field. Invalid filter values return `400` with the reason.
-- **Lists** return `{"items", "page", "per_page", "total"}`.
-- **Completed only.** Analysis, analytics, export and comparison routes return `409` until the capture is `completed`.
+The data page then needs `kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090` in another terminal.
 
-### Health and authentication
+### Scaling speed
 
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/health` | Liveness check (no authentication). |
-| `GET` | `/auth/csrf` | CSRF token for session-authenticated clients. |
-| `POST` | `/auth/register` | JSON `{email, password}`; creates the user and starts a session (`201`; `400` validation, `409` duplicate email). |
-| `POST` | `/auth/login` | JSON `{email, password}`; starts a session (`401` on failure). |
-| `POST` | `/auth/logout` | Ends the session. |
-| `GET` | `/auth/me` | The current user. |
+`k8s/hpa.yaml` scales up without delay (up to 4 pods every 15 seconds) and scales down after 30 seconds of low CPU. `demo.sh` also sets Metrics Server to sample every 15 seconds. These settings suit a demo; a real service would use a longer scale-down window to avoid pods flapping.
 
-### Captures
+### What Prometheus does here
 
-| Method | Route | Description |
-|---|---|---|
-| `POST` | `/captures` | Multipart `file` (and optional `analyze=false`); validates, stores and queues analysis (`201`; `400` rejected file; `413` too large). |
-| `GET` | `/captures` | Paginated list; `page`, `per_page` (max 100), `status`. |
-| `GET` | `/captures/<id>` | Capture record. |
-| `GET` | `/captures/<id>/status` | Status, `packet_count` (live while processing), timestamps, `error_message`. |
-| `POST` | `/captures/<id>/analyze` | Queue analysis (`202`); `409` unless `uploaded` or `failed`; `503` if the broker is unavailable. |
-| `DELETE` | `/captures/<id>` | Delete the file and all stored results (`204`). |
+Prometheus collects numbers from the cluster every 15 seconds and keeps them for 24 hours. The kubelet (cAdvisor) reports CPU and memory per container, and kube-state-metrics reports pod, Deployment and HPA counts. Grafana and the data page read from Prometheus and draw graphs.
 
-### Summary and analytics
+Prometheus does **not** trigger scaling. The HPA reads CPU from Metrics Server and adds or removes pods. Prometheus only records what happened.
 
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/captures/<id>/summary` | Capture info, totals (packets, bytes, unique IPs, flows, malformed) and protocols. |
-| `GET` | `/captures/<id>/protocols` | Packet and byte counts per transport and application protocol. |
-| `GET` | `/captures/<id>/performance` | Throughput, packets per second, packet sizes, time series, TCP retransmissions, handshake RTT and jitter. Optional `link_mbps` (positive number) adds utilisation. |
+### What Valkey and Celery do
 
-### Packets
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/captures/<id>/packets` | Paginated packets (default 50 per page, max 200). Filters: `protocol`, `src_ip`, `dst_ip`, `ip`, `src_port`, `dst_port`, `port`, `flow_id`, `min_length`, `max_length`, `tcp_flags` (letters `FSRPAUEC`), `malformed`, `retransmission`, `q` (search); `sort` (`number`, `time`, `length`), `order`. |
-| `GET` | `/captures/<id>/packets/<packet_number>` | One packet with every extracted field. |
-
-### Flows
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/captures/<id>/flows` | Paginated flows (default 25 per page). Filters: `protocol`, `application`, `ip`, `port`; `sort` (`bytes`, `packets`, `duration`, `start`), `order`. The default (bytes, descending) is the top-flows view. |
-| `GET` | `/captures/<id>/flows/<flow_id>` | One flow. |
-
-### Advanced network intelligence
-
-These routes return `409` with `"reason": "analytics_unavailable"` for captures analysed before Phase 4. Summary responses include the relevant `definitions` (and, for TCP, `limitations`).
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/captures/<id>/analytics` | The complete Phase 4 document (summaries, definitions, limitations, thresholds). |
-| `GET` | `/captures/<id>/tcp/summary` | Connection outcomes, success rate, handshake and lifetime distributions. |
-| `GET` | `/captures/<id>/tcp/connections` | Paginated connections. Filters: `state`, `termination`, `ip`, `port`, `flow_id`, `truncated`, `has_reset`, `zero_window`, `retransmissions`; `sort` (`start`, `duration`, `handshake`, `packets`, `bytes`, `resets`, `zero_window`), `order`. |
-| `GET` | `/captures/<id>/tcp/connections/<connection_id>` | One connection with its loss indicators. |
-| `GET` | `/captures/<id>/tcp/resets` | Reset packet and connection rates, with evidence. |
-| `GET` | `/captures/<id>/tcp/indicators` | Paginated loss indicators. Filters: `type`, `severity`, `connection_id`, `flow_id`; `sort` (`severity`, `count`, `connection`), `order`. Includes a diagnostics summary. |
-| `GET` | `/captures/<id>/tcp/windows` | Window analysis and up to 50 connections with zero-window events. |
-| `GET` | `/captures/<id>/dns/summary` | Latency distribution, failure rates, response codes, server statistics, unanswered counts. |
-| `GET` | `/captures/<id>/dns/transactions` | Paginated transactions. Filters: `status` (`answered`, `unanswered`, `unanswered_inferred_timeout`, `unanswered_indeterminate`, `unmatched_response`), `rcode`, `transport` (`udp`, `tcp`), `client_ip`, `server_ip`, `q`, `min_latency_ms`; `sort` (`time`, `latency`, `name`, `retries`), `order`. |
-| `GET` | `/captures/<id>/dns/transactions/<transaction_id>` | One transaction. |
-| `GET` | `/captures/<id>/traffic/talkers` | Top talkers. Parameters: `by` (`bytes`, `packets`), `role` (`source`, `destination`, `bidirectional`), `limit` (1 to 100, default 10), `ip_version` (`4`, `6`). |
-| `GET` | `/captures/<id>/traffic/direction` | Inbound, outbound, internal and unknown totals. Parameter: `local` (comma-separated addresses or CIDR networks). |
-| `GET` | `/captures/<id>/anomalies` | Paginated findings. Filters: `severity`, `rule`, `ip`, `order`. Includes summary, thresholds and definitions. |
-| `GET` | `/captures/<id>/anomalies/<finding_id>` | One finding. |
-
-### Dashboard and comparison
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/dashboard` | Totals across the caller's captures, status counts, recent sessions, recent traffic, aggregated protocol distribution. |
-| `GET` | `/compare?a=<id>&b=<id>` | Metric deltas, protocol comparison and IP overlap for two different completed captures (`400` for invalid or identical IDs). |
-
-### Reports and exports
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/captures/<id>/report.pdf` | PDF report (extended with Phase 4 sections when available). Optional `local` for direction classification. |
-| `GET` | `/captures/<id>/export/<kind>.csv` | CSV export. Base kinds: `packets`, `flows`, `protocols`, `performance`, `timeseries`. Advanced kinds (`409 analytics_unavailable` for pre-Phase-4 captures): `tcp-connections`, `tcp-windows`, `tcp-indicators`, `tcp-summary`, `dns-transactions`, `dns-summary`, `top-talkers`, `traffic-direction`, `anomalies`, `analytics-summary`. List-style exports accept the same filters as their list endpoints. An unknown kind returns `404`. |
-
-### Frontend routes
-
-Any non-`/api` path that is not a real file returns `index.html` so client-side routes survive a reload. Unclaimed `/api/...` paths return a JSON `404`.
+Analysing a capture file takes a while, so the web app does not do it inside the upload request. It puts a job in **Valkey** (an open-source fork of Redis, used as the queue) and a **Celery** worker picks it up and runs the analysis. Both are needed for uploads to be processed. The load test only calls `/api/v1/health`, so it does not exercise them, and only the web pods are autoscaled.
 
 ## Testing and Validation
 
@@ -1198,14 +1094,6 @@ npm --prefix frontend run build
 uv run playwright install chromium     # once; or set NETSCOPE_CHROMIUM_PATH
 uv run pytest tests/e2e
 ```
-
-## Operational Notes
-
-- **Two process types.** The web process (Flask) and one or more Celery workers must share the database, the broker and, because the worker reads uploaded files from disk, the upload folder. If web and worker run on different machines, `NETSCOPE_UPLOAD_FOLDER` must point at storage both can reach.
-- **Production-style serving.** `gunicorn` is a declared dependency (for example `uv run python -m gunicorn --chdir backend wsgi:app`), and the repository includes a local Docker Compose setup (see [Docker Deployment](#docker-deployment)), Kubernetes manifests for a Minikube cluster (see [Kubernetes Deployment](#kubernetes-deployment)) and Ansible playbooks that apply them (see [Ansible Automation](#ansible-automation)). NetScope is not described here as hosted anywhere. Run it behind HTTPS with `NETSCOPE_ENV=production` and a real `NETSCOPE_SECRET_KEY`.
-- **Resource use.** Analysis speed is bounded by Scapy's dissection. Memory grows with the number of distinct flows, connections, DNS transactions and addresses, not with packet count. Size `NETSCOPE_MAX_UPLOAD_BYTES` and `NETSCOPE_MAX_PACKETS` for your hardware, and give workers enough time for your largest expected capture.
-- **Uploads and secrets.** Capture files are stored under the upload folder and are git-ignored (`*.pcap`, `*.pcapng`, `instance/`). `.env` files are git-ignored; never commit credentials. Treat uploaded captures as sensitive data.
-- **Progress.** While a capture is `processing`, `packet_count` advances after every stored batch, so progress is a packet count, not a percentage (the total is unknown until the file has been read).
 
 ## Limitations and Interpretation Notes
 
@@ -1232,16 +1120,6 @@ uv run pytest tests/e2e
 - **Not covered by automated tests:** a live PostgreSQL and a live broker (see [Testing and Validation](#testing-and-validation)).
 - **Kubernetes and Ansible:** verified on a single-node Minikube cluster only. There is no Ingress or TLS, the load test covered only the health endpoint and showed an unexplained failure rate, and the Ansible playbooks work against `localhost` only (see [Kubernetes scope and limits](#kubernetes-scope-and-limits)). The monitoring stack (Phase 2) is configured and statically checked but not yet verified on a live cluster, and keeps Prometheus data in an `emptyDir` (see [Monitoring](#monitoring-prometheus-and-grafana)).
 
-
-## Contributing
-
-There is no separate contributing policy in the repository; the following reflects how the code is organised.
-
-1. Create a branch and keep changes focused.
-2. Run `uv run pytest` and `npm --prefix frontend test` before submitting. Add tests alongside the code you change (`backend/tests/` and `frontend/tests/`).
-3. A schema change needs a new Alembic migration in `backend/migrations/versions/`; the migration test fails if migrations and ORM models disagree.
-4. Keep analytics definitions honest: when you add or change a metric, state its denominator and limitations next to it (see `services/analytics/engine.py`), and do not present a capture-derived indicator as proof.
-5. Never commit secrets, `.env` files or capture files.
 
 ## License
 

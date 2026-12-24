@@ -283,7 +283,7 @@ kubectl describe hpa netscope-web-hpa -n netscope
 | `minReplicas` / `maxReplicas` | 1 / 5 | Scaling bounds. |
 | `averageUtilization` | 50 | Target average CPU as a percentage of the CPU request. |
 
-Kubernetes computes the desired replica count as `ceil(currentReplicas × currentUtilization ÷ targetUtilization)`, within the configured bounds. For example, two replicas averaging 100% CPU against a 50% target give `ceil(2 × 100 ÷ 50) = 4`. No custom `behavior` is configured, so default scaling policies apply, including a scale-down stabilisation window of 300 seconds that prevents rapid fluctuations.
+Kubernetes computes the desired replica count as `ceil(currentReplicas × currentUtilization ÷ targetUtilization)`, within the configured bounds. For example, two replicas averaging 100% CPU against a 50% target give `ceil(2 × 100 ÷ 50) = 4`. A custom `behavior` block speeds up the demo: scale-up adds up to 4 pods every 15 seconds, and scale-down uses a 30-second stabilisation window instead of the default 300.
 
 In the verified cluster the HPA reported `cpu: 1%/50%` at idle, and `describe` showed the condition `ScalingActive True ValidMetricFound`, confirming that metrics were available.
 
@@ -414,7 +414,7 @@ Remember to rerun the migration Job (step 7) when the new image contains new mig
 | Migration Job fails | `kubectl logs job/netscope-migration -n netscope`. Typical causes: PostgreSQL not ready, or a password that no longer matches the one the existing data volume was initialised with. |
 | Pod `Pending` with volume messages | `kubectl get pvc -n netscope` and `kubectl describe pvc <name> -n netscope`; confirm a `standard` StorageClass exists. |
 | HPA shows `<unknown>` for CPU | Metrics Server is not running or not ready (`kubectl top pods -n netscope`), or the web container has no CPU request. Check `kubectl describe hpa netscope-web-hpa -n netscope`. |
-| Replicas stay high after a load test | Expected for about five minutes: the default scale-down stabilisation window is 300 seconds. |
+| Replicas stay high after a load test | Expected briefly: scale-down waits for a 30-second stabilisation window plus fresh metrics. |
 | Captures stay `pending` | The worker is not running or cannot reach Valkey; check the worker logs and that the `valkey` Service has an endpoint. |
 
 ## Current scope

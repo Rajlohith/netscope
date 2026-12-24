@@ -74,7 +74,9 @@ if args and args[0] == "patch" and args[1].startswith("hpa/"):
         err("patch refused")
     ops = json.loads(args[args.index("-p") + 1])
     for op in ops:
-        if op["op"] == "replace" and op["path"] == "/spec/maxReplicas":
+        if op["op"] == "replace" and op["path"] == "/spec/minReplicas":
+            h["min"] = op["value"]
+        elif op["op"] == "replace" and op["path"] == "/spec/maxReplicas":
             h["max"] = op["value"]
         elif op["op"] == "replace" and op["path"].endswith("averageUtilization"):
             h["target"] = op["value"]

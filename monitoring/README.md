@@ -107,7 +107,7 @@ The four required panels are the first four. The fifth is added because it shows
 1. Open the dashboard.
 2. Start the demo (`./demo.sh`, then press **Start Demo** in the control panel; see the main README, "Interactive autoscaling demo") or the Locust test from [`../k8s/README.md`](../k8s/README.md). Send load through the NodePort (as `demo.sh` does), not through `kubectl port-forward`, which reaches a single pod.
 3. Expect, in this order: CPU utilisation above the target, *desired* replicas stepping up (to at most 5), *current* and *available* following a little later as pods start, CPU per pod falling as load spreads.
-4. After the load stops, *desired* replicas drop only after the HPA's default 300 s scale-down stabilisation window, then *available* pods follow. Allow about six minutes.
+4. After the load stops, *desired* replicas drop after the 30 s scale-down stabilisation window, then *available* pods follow. Allow a minute or two.
 
 ## Anonymous Viewer access (no login prompt)
 
@@ -126,7 +126,7 @@ viewers_can_edit = false
 - Anonymous visitors can look at dashboards. They cannot edit, create or administer anything (no Editor or Admin role is granted).
 - The `admin` account and the login page keep working; the generated password and its file `~/.config/netscope-monitoring/grafana-admin.env` are unchanged.
 - Grafana stays a `ClusterIP` Service with no NodePort and no Ingress. `grafana-access.sh`, `verify.sh` and `demo.sh` forward it with `kubectl port-forward --address 127.0.0.1`, so only your own machine can reach it. Anyone with a shell on this machine can open `http://localhost:3000` as a Viewer while a forward is running.
-- Exact dashboard URL: `http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-5m&to=now&timezone=browser&refresh=5s`
+- Exact dashboard URL: `http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-30m&to=now&timezone=browser&refresh=5s`
 - `verify.sh` checks this (function `check_grafana_anonymous` in `scripts/common.sh`): the dashboard URL answers HTTP 200 and does not redirect to `/login`; an anonymous request can read the dashboard but `canEdit` and `canAdmin` are false; an anonymous write request and an anonymous admin request get 401 or 403 (the write probe sends an empty body, so it can never create anything); the login page is still served; and the admin login still works.
 
 Applying the change to an existing installation is a normal `monitoring/scripts/install.sh` (or `upgrade.sh`) run; the Grafana pod restarts once. `demo.sh` does this for you only when it detects that the live `grafana.ini` lacks the setting; otherwise it does not reinstall anything.
@@ -172,7 +172,7 @@ Requests set in the values file: Prometheus 100m CPU / 400Mi, Prometheus Operato
 | HPA panels are empty | The HPA does not exist or targets another Deployment: `kubectl get hpa -n netscope`. Allow up to about 30 s after install for the first scrape. |
 | Dashboard missing in Grafana | `kubectl get cm -n monitoring -l grafana_dashboard=1`; look at the sidecar logs: `kubectl logs -n monitoring deploy/kube-prometheus-stack-grafana -c grafana-sc-dashboard`. |
 | Prometheus pod `Pending` or `OOMKilled` | Not enough memory in Minikube. Give Minikube more (`minikube start --memory=4096`) or reduce `retention` in the values file. |
-| Replica lines stay high after load stops | Expected for about 5 minutes (HPA scale-down stabilisation). |
+| Replica lines stay high after load stops | Expected briefly (30 s HPA scale-down window plus metric delay). |
 | `remove.sh` leaves CRDs | By design; pass `--purge-crds` if no other stack uses them. |
 
 ## Layout

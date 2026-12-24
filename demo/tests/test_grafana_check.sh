@@ -27,6 +27,6 @@ expect login 1
 expect editor 1
 printf 'GRAFANA_USER=admin\nGRAFANA_PASSWORD=wrong\n' >"$TMP/cfg/grafana-admin.env"
 expect viewer 1
-[[ "$(grafana_dashboard_url)" == "http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-5m&to=now&timezone=browser&refresh=5s" ]] || { echo "dashboard URL mismatch"; fails=$((fails + 1)); }
+[[ "$(grafana_dashboard_url)" == "http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-30m&to=now&timezone=browser&refresh=5s" ]] || { echo "dashboard URL mismatch"; fails=$((fails + 1)); }
 echo "failures: $fails"
 exit "$fails"

@@ -24,7 +24,7 @@ class Boundaries(unittest.TestCase):
 
     def test_documented_ranges(self):
         want = {"users": (1, 200, 50), "spawn_rate": (1, 20, 5), "duration": (30, 300, 120),
-                "max_replicas": (1, 5, 5), "cpu_target": (20, 100, 50)}
+                "min_replicas": (1, 10, 1), "max_replicas": (1, 10, 5), "cpu_target": (20, 100, 50)}
         got = {p.key: (p.minimum, p.maximum, p.default) for p in config.PARAMS}
         self.assertEqual(got, want)
 

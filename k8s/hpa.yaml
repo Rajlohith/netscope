@@ -19,3 +19,18 @@ spec:
         target:
           type: Utilization
           averageUtilization: 50
+
+  # Faster than the Kubernetes defaults, so scaling is visible during a demo.
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15

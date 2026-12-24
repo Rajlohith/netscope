@@ -103,7 +103,7 @@ echo "=== A: full run, Stop pressed during load, demo.sh exits by itself ==="
 reset_state
 start_demo
 check "control panel came up" wait_panel
-check "three tabs opened (NetScope, exact Grafana URL, control panel)" bash -c "for i in \$(seq 1 40); do [[ \$(grep -c xdg-open '$TMP/xdg.log' 2>/dev/null) == 3 ]] && break; sleep 0.5; done; grep -c xdg-open '$TMP/xdg.log' | grep -qx 3 && grep -q 'http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-5m&to=now&timezone=browser&refresh=5s' '$TMP/xdg.log' && grep -q ':$NODEPORT' '$TMP/xdg.log' && grep -q '$PANEL' '$TMP/xdg.log'"
+check "four tabs opened" bash -c "for i in \$(seq 1 40); do [[ \$(grep -c xdg-open '$TMP/xdg.log' 2>/dev/null) == 4 ]] && break; sleep 0.5; done; grep -c xdg-open '$TMP/xdg.log' | grep -qx 4 && grep -q 'http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-30m&to=now&timezone=browser&refresh=5s' '$TMP/xdg.log' && grep -q ':$NODEPORT' '$TMP/xdg.log' && grep -q '$PANEL' '$TMP/xdg.log'"
 check "port-forward bound to 127.0.0.1" grep -q -- '--address 127.0.0.1' "$TMP/portforward-args.log"
 check "NodePort from the cluster used for the app URL" grep -q "127.0.0.1:$NODEPORT" "$TMP/demo.out"
 check "Ansible ran prerequisites, deploy and verify with -i inventory.ini" bash -c "grep -c -- '-i inventory.ini' '$TMP/ansible.log' | grep -qx 3"

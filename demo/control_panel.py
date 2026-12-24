@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PORT = 8765
 GRAFANA_URL = (
     "http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling"
-    "?from=now-5m&to=now&timezone=browser&refresh=5s"
+    "?from=now-30m&to=now&timezone=browser&refresh=5s"
 )
 
 
@@ -50,7 +50,7 @@ def print_results(results: dict) -> None:
     s = results["settings"]
     rows = [
         ("Configuration", f"{s['users']} users, {s['spawn_rate']}/s, {s['duration']} s, "
-                           f"max {s['max_replicas']} pods, CPU target {s['cpu_target']}%"),
+                           f"pods {s['min_replicas']}-{s['max_replicas']}, CPU target {s['cpu_target']}%"),
         ("Load duration", f"{results['load_duration_s']} s"
                           + ("  (stopped early)" if results["stopped_early"] else "")),
         ("Total requests", f"{results['total_requests']}"),
@@ -60,7 +60,7 @@ def print_results(results: dict) -> None:
         ("First scale-up", "not observed" if results["first_scale_up_s"] is None
                            else f"{results['first_scale_up_s']} s after load started"),
         ("Scale-down", "n/a" if results["scale_down_s"] is None
-                       else f"back to 1 replica {results['scale_down_s']} s after load stopped"),
+                       else f"back to {s['min_replicas']} pod(s) {results['scale_down_s']} s after load stopped"),
         ("Original HPA settings", "restored" if results["hpa_restored"] else "NOT restored"),
     ]
     print("\n==========================================")
@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--locustfile", default=str(ROOT / "load-testing" / "locustfile.py"))
     ap.add_argument("--poll-interval", type=float, default=2.0)
     ap.add_argument("--exit-grace", type=float,
-                    default=float(os.environ.get("NETSCOPE_DEMO_EXIT_GRACE", 30)),
+                    default=float(os.environ.get("NETSCOPE_DEMO_EXIT_GRACE", 300)),
                     help="Seconds to keep the panel open after a completed run (0 = never exit)")
     ap.add_argument("--recover", action="store_true",
                     help="Restore HPA settings left by an interrupted demo, then exit")
@@ -141,8 +141,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[panel] Demo Control Panel: http://127.0.0.1:{args.port}  (Ctrl+C to stop)", flush=True)
 
     code = 0
+    printed = None
     try:
         while not stop.is_set():
+            if runner.status == "Completed" and runner.results is not printed:
+                printed = runner.results
+                print_results(printed)
             if runner.should_exit():
                 break
             time.sleep(0.25)
@@ -155,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if received:
         code = 128 + received[0]
-    elif runner.results is not None and runner.status == "Completed":
+    elif runner.results is not None and runner.status == "Completed" and runner.results is not printed:
         print_results(runner.results)
     return code
 
