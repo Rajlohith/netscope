@@ -1058,6 +1058,8 @@ python3 demo/control_panel.py --app-url http://$(minikube ip):$(kubectl get svc 
 
 The data page then needs `kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090` in another terminal.
 
+The collected data page has **Download CSV** and **Download JSON** buttons that save the last 30 minutes shown, so you can check the run later. After the demo closes, the buttons still work in an open tab if you do not reload it.
+
 ### Scaling speed
 
 `k8s/hpa.yaml` scales up without delay (up to 4 pods every 15 seconds) and scales down after 30 seconds of low CPU. `demo.sh` also sets Metrics Server to sample every 15 seconds. These settings suit a demo; a real service would use a longer scale-down window to avoid pods flapping.

@@ -44,6 +44,33 @@
     el("code", chart.query, card);
   }
 
+  var latest = null;  // kept, so downloads still work after the panel closes
+
+  function save(ext, type, text) {
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: type }));
+    a.download = "netscope-metrics-" + new Date().toISOString().replace(/[:.]/g, "-") + "." + ext;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  }
+  function csvCell(v) { return '"' + String(v).replace(/"/g, '""') + '"'; }
+  document.getElementById("dl-json").onclick = function () {
+    save("json", "application/json", JSON.stringify(latest, null, 2));
+  };
+  document.getElementById("dl-csv").onclick = function () {
+    var rows = ["time_utc,metric,unit,series,value"];
+    latest.charts.forEach(function (c) {
+      c.series.forEach(function (s) {
+        s.points.forEach(function (p) {
+          rows.push([new Date(p[0] * 1000).toISOString(), c.title, c.unit, s.name, p[1]].map(csvCell).join(","));
+        });
+      });
+    });
+    save("csv", "text/csv", rows.join("\n") + "\n");
+  };
+
   function poll() {
     fetch("/api/metrics", { cache: "no-store" })
       .then(function (r) { return r.json(); })
@@ -52,6 +79,9 @@
         err.hidden = !d.error;
         err.textContent = d.error || "";
         if (d.error) { return; }  // keep the last graphs on screen
+        latest = d;
+        document.getElementById("dl-csv").disabled = false;
+        document.getElementById("dl-json").disabled = false;
         var box = document.getElementById("charts");
         box.textContent = "";
         d.charts.forEach(function (c) { draw(c, d, box); });
