@@ -57,15 +57,6 @@ describe('auth store', () => {
 
     await auth.register({ email: 'alice@example.com', password: 'pw' })
     expect(auth.isAuthenticated).toBe(true)
-
-    authApi.register.mockResolvedValueOnce({
-      verification_required: true,
-      email: 'pending@example.com',
-      message: 'Check your email.',
-    })
-    auth.clear()
-    await auth.register({ email: 'pending@example.com', password: 'pw' })
-    expect(auth.isAuthenticated).toBe(false)
   })
 
   it('leaves state untouched when login fails, and lets the error reach the caller', async () => {

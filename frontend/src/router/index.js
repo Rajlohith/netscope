@@ -36,18 +36,6 @@ export const routes = [
     ],
   },
   {
-    path: '/verify-email',
-    component: AuthLayout,
-    children: [
-      {
-        path: '',
-        name: 'verify-email',
-        component: () => import('@/views/VerifyEmailView.vue'),
-        meta: { title: 'Verify email' },
-      },
-    ],
-  },
-  {
     path: '/',
     component: AppLayout,
     meta: { requiresAuth: true },

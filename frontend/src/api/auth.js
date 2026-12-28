@@ -15,9 +15,5 @@ export const authApi = {
   },
   validateEmail: (email) =>
     apiClient.post('/auth/validate-email', { email }, expect401).then((r) => r.data),
-  verifyEmail: (token) =>
-    apiClient.post('/auth/verify-email', { token }, expect401).then((r) => r.data),
-  resendVerification: (email) =>
-    apiClient.post('/auth/resend-verification', { email }, expect401).then((r) => r.data),
   logout: () => apiClient.post('/auth/logout', null, expect401).then((r) => r.data),
 }

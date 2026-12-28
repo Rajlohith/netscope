@@ -2,11 +2,11 @@
 
 NetScope does not currently implement self-service password reset. This document records the
 recommended secure architecture for adding it later without weakening the existing authentication
-or email-verification guarantees.
+or password-security guarantees.
 
 ## 1. Data Model & Migration
 
-Add a dedicated `password_reset_tokens` table mirroring `email_verification_tokens`:
+Add a dedicated `password_reset_tokens` table:
 
 - `id`: UUID primary key.
 - `user_id`: UUID foreign key to `users.id` (`ON DELETE CASCADE`), indexed.
@@ -28,7 +28,7 @@ can be invalidated cleanly whenever a password changes:
    - Accepts `{email}`.
    - Enforces sliding-window rate limits per IP and per normalized email hash (`429` + `Retry-After`).
    - Always returns a generic `202 Accepted` response (*"If an account exists for this email address, a password reset link has been sent."*) to prevent account enumeration.
-   - If the user exists, revokes any previous active reset tokens for that user, stores a new hashed token, and sends a reset email via `email_service`.
+   - If the user exists, revokes any previous active reset tokens for that user, stores a new hashed token, and sends a reset email via an SMTP email delivery service introduced alongside password reset.
 
 2. `POST /api/v1/auth/reset-password`
    - Accepts `{token, password, password_confirm}`.

@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/errors'
 import LoginView from '@/views/LoginView.vue'
 import RegisterView from '@/views/RegisterView.vue'
-import VerifyEmailView from '@/views/VerifyEmailView.vue'
 import { useAuthStore } from '@/stores/auth'
 
 import { mountAt, settle, text } from '../helpers'
@@ -14,8 +13,6 @@ vi.mock('@/api/auth', () => ({
     login: vi.fn(),
     register: vi.fn(),
     validateEmail: vi.fn(),
-    verifyEmail: vi.fn(),
-    resendVerification: vi.fn(),
     logout: vi.fn(),
   },
 }))
@@ -23,7 +20,7 @@ vi.mock('@/api/client', () => ({ resetCsrfToken: vi.fn() }))
 const { authApi } = await import('@/api/auth')
 
 const STRONG_PW = 'Tr0ub4dor&Horse!'
-const user = { id: '1', email: 'alice@example.com', email_verified: true }
+const user = { id: '1', email: 'alice@example.com' }
 beforeEach(() => {
   vi.clearAllMocks()
   authApi.validateEmail.mockResolvedValue({
@@ -83,27 +80,6 @@ describe('LoginView', () => {
     expect(router.currentRoute.value.name).toBe('login')
   })
 
-  it('shows a resend verification link when login is blocked for unverified email', async () => {
-    authApi.login.mockRejectedValue(
-      new ApiError({
-        message: 'Please verify your email address before signing in.',
-        status: 403,
-        reason: 'email_not_verified',
-        email: 'alice@example.com',
-      }),
-    )
-    authApi.resendVerification.mockResolvedValue({
-      message: 'A new verification link has been sent.',
-    })
-    const { wrapper } = await mountAt(LoginView, '/login')
-    await fillLogin(wrapper, 'alice@example.com', STRONG_PW)
-    expect(wrapper.get('[data-alert="warning"]').text()).toContain('verify your email')
-    await wrapper.get('[data-testid="login-resend-btn"]').trigger('click')
-    await settle()
-    expect(authApi.resendVerification).toHaveBeenCalledWith('alice@example.com')
-    expect(wrapper.get('[data-alert="info"]').text()).toContain('new verification link')
-  })
-
   it('explains an unreachable server', async () => {
     authApi.login.mockRejectedValue(new ApiError({ message: 'Unable to reach the NetScope server.', kind: 'network' }))
     const { wrapper } = await mountAt(LoginView, '/login')
@@ -147,14 +123,9 @@ describe('LoginView', () => {
 })
 
 describe('RegisterView', () => {
-  it('shows the email verification confirmation screen after registration', async () => {
-    authApi.register.mockResolvedValue({
-      status: 'verification_required',
-      verification_required: true,
-      email: 'alice@example.com',
-      message: 'If this email address is eligible for registration, we have sent a verification link.',
-    })
-    const { wrapper } = await mountAt(RegisterView, '/register')
+  it('creates the account, logs in immediately, and goes to the dashboard', async () => {
+    authApi.register.mockResolvedValue({ user })
+    const { wrapper, router } = await mountAt(RegisterView, '/register')
     await fillRegister(wrapper, 'alice@example.com', STRONG_PW)
     expect(authApi.register).toHaveBeenCalledWith({
       email: 'alice@example.com',
@@ -162,9 +133,8 @@ describe('RegisterView', () => {
       password_confirm: STRONG_PW,
       accept_email_typo: false,
     })
-    expect(useAuthStore().isAuthenticated).toBe(false)
-    expect(wrapper.get('[data-testid="verification-confirmation"]').text()).toContain('alice@example.com')
-    expect(wrapper.get('[data-testid="resend-verification-btn"]').attributes('disabled')).toBeDefined()
+    expect(useAuthStore().isAuthenticated).toBe(true)
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('dashboard'))
   })
 
   it('updates password strength indicator and requirements live', async () => {
@@ -219,12 +189,8 @@ describe('RegisterView', () => {
         },
       }),
     )
-    authApi.register.mockResolvedValueOnce({
-      verification_required: true,
-      email: 'alice@gmail.com',
-      message: 'Verification email sent.',
-    })
-    const { wrapper } = await mountAt(RegisterView, '/register')
+    authApi.register.mockResolvedValueOnce({ user: { id: '1', email: 'alice@gmail.com' } })
+    const { wrapper, router } = await mountAt(RegisterView, '/register')
     await fillRegister(wrapper, 'alice@gmial.com', STRONG_PW)
     expect(wrapper.get('[data-testid="email-typo-suggestion"]').text()).toContain('alice@gmail.com')
 
@@ -239,6 +205,7 @@ describe('RegisterView', () => {
       password_confirm: STRONG_PW,
       accept_email_typo: false,
     })
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('dashboard'))
   })
 
   it('lets the user dismiss a typo suggestion and keep their email', async () => {
@@ -255,11 +222,7 @@ describe('RegisterView', () => {
         },
       }),
     )
-    authApi.register.mockResolvedValueOnce({
-      verification_required: true,
-      email: 'alice@gmial.com',
-      message: 'Verification email sent.',
-    })
+    authApi.register.mockResolvedValueOnce({ user: { id: '1', email: 'alice@gmial.com' } })
     const { wrapper } = await mountAt(RegisterView, '/register')
     await fillRegister(wrapper, 'alice@gmial.com', STRONG_PW)
     await wrapper.get('[data-testid="dismiss-typo-btn"]').trigger('click')
@@ -278,6 +241,15 @@ describe('RegisterView', () => {
     await fillRegister(wrapper, 'nope', STRONG_PW)
     expect(authApi.register).not.toHaveBeenCalled()
     expect(wrapper.get('#email-error').text()).toContain('valid email')
+  })
+
+  it('reports a duplicate email on the email field', async () => {
+    authApi.register.mockRejectedValue(
+      new ApiError({ message: 'An account with this email already exists.', status: 409 }),
+    )
+    const { wrapper } = await mountAt(RegisterView, '/register')
+    await fillRegister(wrapper, 'alice@example.com', STRONG_PW)
+    expect(wrapper.get('#email-error').text()).toBe('An account with this email already exists.')
   })
 
   it('shows server validation errors next to the fields they belong to', async () => {
@@ -305,47 +277,5 @@ describe('RegisterView', () => {
     const { wrapper } = await mountAt(RegisterView, '/register')
     await fillRegister(wrapper, 'a@example.com', STRONG_PW)
     expect(wrapper.get('[data-alert="error"]').text()).toContain('ran into a problem')
-  })
-})
-
-describe('VerifyEmailView', () => {
-  it('shows success state when token is valid', async () => {
-    authApi.verifyEmail.mockResolvedValue({
-      status: 'verified',
-      message: 'Your email address has been verified. You can now sign in.',
-    })
-    const { wrapper } = await mountAt(VerifyEmailView, '/verify-email?token=good-token')
-    await settle()
-    expect(authApi.verifyEmail).toHaveBeenCalledWith('good-token')
-    expect(wrapper.get('[data-testid="verify-success"]').text()).toContain('verified')
-  })
-
-  it('shows expired state and allows resending verification email', async () => {
-    authApi.verifyEmail.mockRejectedValue(
-      new ApiError({
-        message: 'This verification link has expired.',
-        status: 400,
-        reason: 'expired',
-      }),
-    )
-    authApi.resendVerification.mockResolvedValue({
-      message: 'If an unverified account exists, a new link has been sent.',
-    })
-    const { wrapper } = await mountAt(VerifyEmailView, '/verify-email?token=old-token')
-    await settle()
-    expect(wrapper.get('[data-testid="verify-failure"]').text()).toContain('expired')
-
-    await wrapper.find('#resend-email').setValue('alice@example.com')
-    await wrapper.find('form').trigger('submit')
-    await settle()
-    expect(authApi.resendVerification).toHaveBeenCalledWith('alice@example.com')
-    expect(wrapper.get('[data-alert="info"]').text()).toContain('new link')
-  })
-
-  it('shows missing-token message when no token query param is present', async () => {
-    const { wrapper } = await mountAt(VerifyEmailView, '/verify-email')
-    await settle()
-    expect(authApi.verifyEmail).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="verify-failure"]').text()).toContain('No verification token')
   })
 })

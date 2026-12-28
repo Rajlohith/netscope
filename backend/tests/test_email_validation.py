@@ -212,7 +212,7 @@ def test_dns_validation_mx_fallback_invalid_and_temporary_failure():
     assert temp_res.is_valid is False
 
 
-def test_validate_email_api_and_typo_override_flow(client, email_backend):
+def test_validate_email_api_and_typo_override_flow(client):
     # Typo suggestion returned by /validate-email without DNS
     val = client.post("/api/v1/auth/validate-email", json={"email": "alice@gmial.com"})
     assert val.status_code == 200
@@ -229,7 +229,7 @@ def test_validate_email_api_and_typo_override_flow(client, email_backend):
     assert typo_reg.get_json()["error"]["reason"] == "typo_suggestion"
     assert typo_reg.get_json()["error"]["suggestion"]["suggested_domain"] == "gmail.com"
 
-    # Explicitly dismissing the typo allows registration to proceed
+    # Explicitly dismissing the typo allows registration to proceed and logs in immediately
     accepted = client.post(
         "/api/v1/auth/register",
         json={
@@ -238,8 +238,8 @@ def test_validate_email_api_and_typo_override_flow(client, email_backend):
             "accept_email_typo": True,
         },
     )
-    assert accepted.status_code == 202
-    assert len(email_backend.sent) == 1
+    assert accepted.status_code == 201
+    assert accepted.get_json()["user"]["email"] == "alice@gmial.com"
 
     # Disposable domain rejected even if accept_email_typo=True
     disp = client.post(
@@ -258,7 +258,8 @@ def test_validate_email_api_and_typo_override_flow(client, email_backend):
         "/api/v1/auth/register",
         json={"email": "student@rvce.edu.in", "password": "Tr0ub4dor&Horse!"},
     )
-    assert inst.status_code == 202
+    assert inst.status_code == 201
+    assert inst.get_json()["user"]["email"] == "student@rvce.edu.in"
 
 
 def test_every_common_domain_is_recognized():

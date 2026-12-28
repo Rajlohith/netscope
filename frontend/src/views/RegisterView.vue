@@ -5,7 +5,6 @@ import { useRoute, useRouter } from 'vue-router'
 import { authApi } from '@/api/auth'
 import AlertBanner from '@/components/common/AlertBanner.vue'
 import TextField from '@/components/common/TextField.vue'
-import { useCooldown } from '@/composables/useCooldown'
 import { useAuthStore } from '@/stores/auth'
 import { assessPasswordStrength, validatePasswordClient } from '@/utils/password'
 import { safeNext } from '@/utils/safeNext'
@@ -25,13 +24,6 @@ const submitting = ref(false)
 const typoSuggestion = ref(null)
 const acceptedOriginalTypo = ref(false)
 const validatingEmail = ref(false)
-
-// Confirmation view state after registration succeeds.
-const confirmation = ref(null)
-const resending = ref(false)
-const resendMessage = ref('')
-const resendError = ref('')
-const cooldown = useCooldown(60)
 
 let validateTimer = null
 let validateSeq = 0
@@ -166,23 +158,13 @@ async function submit() {
 
   submitting.value = true
   try {
-    const res = await auth.register({
+    await auth.register({
       email: email.value,
       password: password.value,
       password_confirm: passwordConfirm.value,
       accept_email_typo: acceptedOriginalTypo.value,
     })
-    if (res?.verification_required) {
-      confirmation.value = {
-        email: res.email || email.value.trim().toLowerCase(),
-        message:
-          res.message ||
-          'If this email address is eligible for registration, we have sent a verification link to your inbox.',
-      }
-      cooldown.start(60)
-    } else {
-      await router.replace(safeNext(route.query.next) || { name: 'dashboard' })
-    }
+    await router.replace(safeNext(route.query.next) || { name: 'dashboard' })
   } catch (e) {
     if (e.reason === 'typo_suggestion' && e.suggestion) {
       typoSuggestion.value = e.suggestion
@@ -199,62 +181,10 @@ async function submit() {
     submitting.value = false
   }
 }
-
-async function resend() {
-  if (resending.value || cooldown.remaining.value > 0 || !confirmation.value) return
-  resending.value = true
-  resendMessage.value = ''
-  resendError.value = ''
-  try {
-    const res = await authApi.resendVerification(confirmation.value.email)
-    resendMessage.value = res.message || 'Verification email sent. Please check your inbox.'
-    cooldown.start(60)
-  } catch (e) {
-    resendError.value = e.message
-    if (e.retryAfter > 0) cooldown.start(e.retryAfter)
-  } finally {
-    resending.value = false
-  }
-}
 </script>
 
 <template>
-  <div v-if="confirmation" data-testid="verification-confirmation">
-    <h1 class="mb-3 text-xl font-semibold text-slate-900">Check your email</h1>
-
-    <AlertBanner kind="success" class="mb-4">
-      {{ confirmation.message }}
-    </AlertBanner>
-
-    <p class="mb-4 text-sm text-slate-600">
-      We sent a verification link to
-      <span class="font-medium text-slate-900">{{ confirmation.email }}</span>.
-      Open the link in that email to activate your account before signing in.
-    </p>
-
-    <AlertBanner v-if="resendMessage" kind="info" class="mb-3">{{ resendMessage }}</AlertBanner>
-    <AlertBanner v-if="resendError" kind="error" class="mb-3">{{ resendError }}</AlertBanner>
-
-    <button
-      type="button"
-      class="btn w-full py-2"
-      data-testid="resend-verification-btn"
-      :disabled="resending || cooldown.remaining.value > 0"
-      @click="resend"
-    >
-      <template v-if="resending">Sending verification email…</template>
-      <template v-else-if="cooldown.remaining.value > 0">
-        Resend available in {{ cooldown.remaining.value }}s
-      </template>
-      <template v-else>Resend verification email</template>
-    </button>
-
-    <p class="mt-4 text-sm">
-      Already verified? <RouterLink class="link" :to="loginTarget">Sign in</RouterLink>
-    </p>
-  </div>
-
-  <div v-else>
+  <div>
     <h1 class="mb-4 text-xl font-semibold text-slate-900">Create an account</h1>
 
     <AlertBanner v-if="formError" kind="error" class="mb-4">{{ formError }}</AlertBanner>

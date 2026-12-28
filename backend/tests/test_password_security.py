@@ -139,8 +139,6 @@ def test_legacy_pbkdf2_hash_verifies_and_upgrades_on_login(client):
     user = User(
         email="legacyhash@example.com",
         password_hash=legacy_hash,
-        email_verified=True,
-        verification_required=True,
     )
     db.session.add(user)
     db.session.commit()
