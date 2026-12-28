@@ -18,6 +18,8 @@ export function useCaptureUpload() {
   const uploading = ref(false)
   const progress = ref(0) // 0..1
   const error = ref('')
+  const errorKind = ref('') // 'storage_quota_exceeded' | 'concurrency_limit_exceeded' | ''
+  const savedOnLimit = ref(null) // capture saved in 'uploaded' state when 429 occurred
   const uploaded = ref(null) // the capture record after a successful upload
 
   const fileLabel = computed(() =>
@@ -27,7 +29,9 @@ export function useCaptureUpload() {
 
   function pick(chosen) {
     uploaded.value = null
+    savedOnLimit.value = null
     error.value = ''
+    errorKind.value = ''
     progress.value = 0
     if (!chosen) {
       file.value = null
@@ -45,6 +49,8 @@ export function useCaptureUpload() {
     uploading.value = true
     progress.value = 0
     error.value = ''
+    errorKind.value = ''
+    savedOnLimit.value = null
     uploaded.value = null
     try {
       const capture = await capturesApi.upload(file.value, {
@@ -61,6 +67,13 @@ export function useCaptureUpload() {
       error.value = e.isNetworkError
         ? 'Upload failed: could not reach the server.'
         : e.message || 'Upload failed.'
+      if (e.reason === 'storage_quota_exceeded' || e.reason === 'concurrency_limit_exceeded') {
+        errorKind.value = e.reason
+      }
+      if (e.reason === 'concurrency_limit_exceeded' && e.capture) {
+        savedOnLimit.value = e.capture
+        file.value = null
+      }
       progress.value = 0
       return null
     } finally {
@@ -68,5 +81,18 @@ export function useCaptureUpload() {
     }
   }
 
-  return { file, analyze, uploading, progress, error, uploaded, fileLabel, canUpload, pick, upload }
+  return {
+    file,
+    analyze,
+    uploading,
+    progress,
+    error,
+    errorKind,
+    savedOnLimit,
+    uploaded,
+    fileLabel,
+    canUpload,
+    pick,
+    upload,
+  }
 }

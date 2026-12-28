@@ -14,7 +14,7 @@ from app.extensions import db
 from app.models.capture import CaptureStatus
 from app.orm import CaptureRecord, User
 from app.plans import MB, get_plan_limits
-from app.services import capture_storage, resource_service
+from app.services import activity_service, capture_storage, resource_service
 from app.services.capture_storage import UploadRejected
 
 logger = logging.getLogger(__name__)
@@ -95,7 +95,30 @@ def create_capture(user: User, upload: FileStorage | None, analyze: bool = True)
     remaining_bytes = limits.storage_quota_bytes - used_bytes
     quota_exc = _storage_quota_error(limits.plan.value, used_bytes, limits.storage_quota_bytes)
     if remaining_bytes <= 0:
+        activity_service.record_event(
+            user.id,
+            "quota.storage_exceeded",
+            f"Storage quota exceeded ({_format_storage_mb(used_bytes)} / {_format_storage_mb(limits.storage_quota_bytes)})",
+            level="warning",
+            details={
+                "plan": limits.plan.value,
+                "used_bytes": used_bytes,
+                "quota_bytes": limits.storage_quota_bytes,
+            },
+        )
         raise quota_exc
+
+    activity_service.record_event(
+        user.id,
+        "quota.storage_checked",
+        f"Storage quota checked: {_format_storage_mb(used_bytes)} / {_format_storage_mb(limits.storage_quota_bytes)} used",
+        level="info",
+        details={
+            "plan": limits.plan.value,
+            "used_bytes": used_bytes,
+            "quota_bytes": limits.storage_quota_bytes,
+        },
+    )
 
     display_name = secure_filename(upload.filename)[:255] or "capture"
     capture_id = uuid.uuid4()
@@ -109,6 +132,17 @@ def create_capture(user: User, upload: FileStorage | None, analyze: bool = True)
         )
     except UploadRejected as exc:
         if exc.reason == "storage_quota_exceeded":
+            activity_service.record_event(
+                user.id,
+                "quota.storage_exceeded",
+                f"Upload rejected: storage quota exceeded ({_format_storage_mb(used_bytes)} / {_format_storage_mb(limits.storage_quota_bytes)})",
+                level="warning",
+                details={
+                    "plan": limits.plan.value,
+                    "used_bytes": used_bytes,
+                    "quota_bytes": limits.storage_quota_bytes,
+                },
+            )
             raise quota_exc from exc
         raise
 
@@ -133,10 +167,48 @@ def create_capture(user: User, upload: FileStorage | None, analyze: bool = True)
             )
         db.session.add(record)
         db.session.commit()
+    except StorageQuotaExceeded:
+        db.session.rollback()
+        capture_storage.delete_stored_file(stored.storage_path)
+        activity_service.record_event(
+            user.id,
+            "quota.storage_exceeded",
+            "Upload rejected: storage quota exceeded during commit",
+            level="warning",
+            details={"plan": limits.plan.value, "quota_bytes": limits.storage_quota_bytes},
+        )
+        raise
     except Exception:
         db.session.rollback()
         capture_storage.delete_stored_file(stored.storage_path)
         raise
+
+    new_used = latest_used + stored.size_bytes
+    short_id = str(record.id)[:8]
+    activity_service.record_event(
+        user.id,
+        "capture.uploaded",
+        f"Capture uploaded ({short_id}, {stored.file_format.upper()}, {stored.size_bytes} B)",
+        level="success",
+        capture_id=record.id,
+        details={
+            "format": stored.file_format,
+            "size_bytes": stored.size_bytes,
+            "plan": limits.plan.value,
+        },
+    )
+    activity_service.record_event(
+        user.id,
+        "resource.updated",
+        f"Storage usage updated: {_format_storage_mb(new_used)} / {_format_storage_mb(limits.storage_quota_bytes)}",
+        level="info",
+        capture_id=record.id,
+        details={
+            "used_bytes": new_used,
+            "quota_bytes": limits.storage_quota_bytes,
+            "plan": limits.plan.value,
+        },
+    )
 
     if analyze:
         try:
@@ -188,6 +260,18 @@ def queue_analysis(record: CaptureRecord) -> None:
     active = resource_service.get_active_analysis_count(owner.id)
     if active >= limits.max_concurrent_analyses:
         db.session.rollback()
+        activity_service.record_event(
+            owner.id,
+            "quota.concurrency_exceeded",
+            f"Concurrency limit reached ({active}/{limits.max_concurrent_analyses} active on {limits.plan.value} plan)",
+            level="warning",
+            capture_id=record.id,
+            details={
+                "plan": limits.plan.value,
+                "active_analyses": active,
+                "max_concurrent_analyses": limits.max_concurrent_analyses,
+            },
+        )
         noun = "analysis" if limits.max_concurrent_analyses == 1 else "analyses"
         raise ConcurrencyLimitExceeded(
             f"Your {limits.plan.value.title()} plan allows {limits.max_concurrent_analyses} "
@@ -221,6 +305,28 @@ def queue_analysis(record: CaptureRecord) -> None:
             "for uploaded or failed captures."
         )
 
+    short_id = str(record.id)[:8]
+    activity_service.record_event(
+        owner.id,
+        "analysis.submitted",
+        f"Analysis submitted for capture {short_id}",
+        level="info",
+        capture_id=record.id,
+        details={"plan": limits.plan.value},
+    )
+    activity_service.record_event(
+        owner.id,
+        "job.queued",
+        f"Job queued ({short_id}, plan={limits.plan.value}, priority={limits.priority}, celery_priority={limits.celery_priority})",
+        level="info",
+        capture_id=record.id,
+        details={
+            "plan": limits.plan.value,
+            "priority": limits.priority,
+            "celery_priority": limits.celery_priority,
+        },
+    )
+
     try:
         analyze_capture.apply_async(
             args=[str(record.id)],
@@ -241,12 +347,43 @@ def queue_analysis(record: CaptureRecord) -> None:
         )
         db.session.commit()
         db.session.refresh(record)
+        activity_service.record_event(
+            owner.id,
+            "analysis.failed",
+            f"Could not queue analysis ({short_id}): job service unavailable",
+            level="error",
+            capture_id=record.id,
+            details={"plan": limits.plan.value},
+        )
         raise QueueUnavailable(str(exc)) from exc
     db.session.refresh(record)
 
 
 def delete_capture(record: CaptureRecord) -> None:
     """Remove the file first (so a failure keeps the row), then the record."""
+    owner_id = record.owner_id
+    capture_id = record.id
+    short_id = str(capture_id)[:8]
     capture_storage.delete_stored_file(record.storage_path)
     db.session.delete(record)
     db.session.commit()
+
+    used = resource_service.get_storage_used_bytes(owner_id)
+    owner = db.session.get(User, owner_id)
+    plan_name = owner.plan.value if owner is not None else "free"
+    quota = get_plan_limits(plan_name).storage_quota_bytes
+    activity_service.record_event(
+        owner_id,
+        "capture.deleted",
+        f"Capture deleted ({short_id})",
+        level="info",
+        capture_id=None,  # capture row is gone
+        details={"plan": plan_name},
+    )
+    activity_service.record_event(
+        owner_id,
+        "resource.updated",
+        f"Storage usage updated: {_format_storage_mb(used)} / {_format_storage_mb(quota)}",
+        level="info",
+        details={"used_bytes": used, "quota_bytes": quota, "plan": plan_name},
+    )

@@ -13,6 +13,7 @@ import { resetSessionData } from './session'
  */
 export const useAuthStore = defineStore('auth', () => {
   const user = ref(null)
+  const resources = ref(null)
   // 'unknown' until the first /auth/me answer (or if the server could not be reached).
   const status = ref('unknown')
   let pending = null
@@ -23,10 +24,22 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const data = await authApi.me()
       user.value = data.user
+      resources.value = data.resources ?? null
       status.value = 'authenticated'
     } catch (error) {
       if (error.isUnauthorized) clear()
       else status.value = 'unknown'
+    }
+  }
+
+  /** Refresh authoritative plan limits and current usage from /auth/me. */
+  async function refreshResources() {
+    try {
+      const data = await authApi.me()
+      if (data?.user) user.value = data.user
+      if (data?.resources !== undefined) resources.value = data.resources
+    } catch (error) {
+      if (error?.isUnauthorized) clear()
     }
   }
 
@@ -70,10 +83,23 @@ export const useAuthStore = defineStore('auth', () => {
   /** Forget the user locally, e.g. after sign-out or any 401 from the API. */
   function clear() {
     user.value = null
+    resources.value = null
     status.value = 'anonymous'
     resetCsrfToken()
     resetSessionData()
   }
 
-  return { user, status, isAuthenticated, loadUser, ensureLoaded, login, register, signOut, clear }
+  return {
+    user,
+    resources,
+    status,
+    isAuthenticated,
+    loadUser,
+    refreshResources,
+    ensureLoaded,
+    login,
+    register,
+    signOut,
+    clear,
+  }
 })

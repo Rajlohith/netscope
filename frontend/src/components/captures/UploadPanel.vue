@@ -6,8 +6,19 @@ import { ALLOWED_EXTENSIONS, useCaptureUpload } from '@/composables/useCaptureUp
 
 const emit = defineEmits(['uploaded'])
 
-const { analyze, uploading, progress, error, uploaded, fileLabel, canUpload, pick, upload } =
-  useCaptureUpload()
+const {
+  analyze,
+  uploading,
+  progress,
+  error,
+  errorKind,
+  savedOnLimit,
+  uploaded,
+  fileLabel,
+  canUpload,
+  pick,
+  upload,
+} = useCaptureUpload()
 
 const input = ref(null)
 const dragging = ref(false)
@@ -32,6 +43,9 @@ async function submit() {
   if (capture) {
     if (input.value) input.value.value = ''
     emit('uploaded', capture)
+  } else if (savedOnLimit.value) {
+    if (input.value) input.value.value = ''
+    emit('uploaded', savedOnLimit.value)
   }
 }
 </script>
@@ -87,7 +101,23 @@ async function submit() {
       </div>
 
       <p id="upload-message" class="mt-3 text-sm" role="status" aria-live="polite">
-        <span v-if="error" class="text-red-700">{{ error }}</span>
+        <span
+          v-if="error && savedOnLimit"
+          class="text-amber-800"
+          data-testid="upload-quota-warning"
+        >
+          {{ error }}
+          <RouterLink class="underline" :to="{ name: 'capture-overview', params: { id: savedOnLimit.id } }">
+            Open saved capture
+          </RouterLink>
+        </span>
+        <span
+          v-else-if="error"
+          class="text-red-700"
+          :data-testid="errorKind ? 'upload-quota-error' : undefined"
+        >
+          {{ error }}
+        </span>
         <span v-else-if="uploaded && uploaded.status === 'failed'" class="text-red-700">
           Uploaded, but analysis could not start: {{ uploaded.error_message || 'unknown error' }}
           <RouterLink class="underline" :to="{ name: 'capture-overview', params: { id: uploaded.id } }">

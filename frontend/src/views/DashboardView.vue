@@ -6,16 +6,29 @@ import AlertBanner from '@/components/common/AlertBanner.vue'
 import AppCard from '@/components/common/AppCard.vue'
 import StateBlock from '@/components/common/StateBlock.vue'
 import StatCard from '@/components/common/StatCard.vue'
+import ActivityTerminal from '@/components/dashboard/ActivityTerminal.vue'
 import RecentSessionsTable from '@/components/dashboard/RecentSessionsTable.vue'
+import ResourcePanel from '@/components/dashboard/ResourcePanel.vue'
 import StatusSummary from '@/components/dashboard/StatusSummary.vue'
 import { usePolling } from '@/composables/usePolling'
+import { useActivityStore } from '@/stores/activity'
+import { useAuthStore } from '@/stores/auth'
 import { useDashboardStore } from '@/stores/dashboard'
 import { capturesBytesBar, protocolDoughnut } from '@/utils/charts'
 import { pct } from '@/utils/analytics'
 import { bytes, num } from '@/utils/format'
 
 const store = useDashboardStore()
-const poller = usePolling(() => store.fetch({ silent: true }), { interval: 2500 })
+const auth = useAuthStore()
+const activity = useActivityStore()
+
+const dashboardPoller = usePolling(
+  async () => {
+    await Promise.all([store.fetch({ silent: true }), auth.refreshResources()])
+  },
+  { interval: 2500 },
+)
+const activityPoller = usePolling(() => activity.fetch({ silent: true }), { interval: 1500 })
 
 const data = computed(() => store.data)
 const trafficChart = computed(() =>
@@ -25,15 +38,24 @@ const protocolChart = computed(() =>
   data.value?.protocols.transport.length ? protocolDoughnut(data.value.protocols.transport) : null,
 )
 
-// Keep the numbers live only while something is being analysed.
+// Keep the dashboard numbers live only while something is being analysed.
 watch(
   () => store.inProgress,
-  (count) => (count > 0 ? poller.start() : poller.stop()),
+  (count) => (count > 0 ? dashboardPoller.start() : dashboardPoller.stop()),
   { immediate: true },
 )
 
-onMounted(() => store.fetch())
-onBeforeUnmount(poller.stop)
+onMounted(() => {
+  activity.resetDisplayFilter()
+  store.fetch()
+  activity.fetch()
+  auth.refreshResources()
+  activityPoller.start()
+})
+onBeforeUnmount(() => {
+  dashboardPoller.stop()
+  activityPoller.stop()
+})
 </script>
 
 <template>
@@ -42,6 +64,15 @@ onBeforeUnmount(poller.stop)
       <h2 class="text-lg font-semibold text-slate-900">Network overview</h2>
       <p class="mt-1 text-slate-500">Traffic captured and analysed across your sessions.</p>
     </div>
+
+    <ResourcePanel v-if="auth.resources" :resources="auth.resources" />
+
+    <ActivityTerminal
+      :events="activity.visibleItems"
+      :loading="activity.loading"
+      :error="activity.error"
+      @clear="activity.clearDisplay()"
+    />
 
     <AppCard v-if="store.loading && !data" flush>
       <StateBlock kind="loading" message="Loading dashboard…" />

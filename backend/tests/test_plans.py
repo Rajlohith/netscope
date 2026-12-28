@@ -85,6 +85,8 @@ def test_new_users_default_to_free_even_if_pro_requested(client):
         "storage_used_bytes": 0,
         "storage_remaining_bytes": 500 * MB,
         "active_analyses": 0,
+        "queued_analyses": 0,
+        "processing_analyses": 0,
     }
 
 

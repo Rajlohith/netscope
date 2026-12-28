@@ -10,10 +10,12 @@ import PaginationBar from '@/components/common/PaginationBar.vue'
 import StateBlock from '@/components/common/StateBlock.vue'
 import { usePolling } from '@/composables/usePolling'
 import { useRouteQuery } from '@/composables/useRouteQuery'
+import { useAuthStore } from '@/stores/auth'
 import { useCapturesStore } from '@/stores/captures'
 
 const STATUSES = ['completed', 'processing', 'pending', 'uploaded', 'failed']
 
+const auth = useAuthStore()
 const store = useCapturesStore()
 const router = useRouter()
 const { applied, apply, setPage } = useRouteQuery({ page: 1, status: '' })
@@ -38,16 +40,26 @@ onMounted(load)
 
 const onStatusChange = (event) => apply({ status: event.target.value, page: 1 })
 
-function onDelete(capture) {
+async function onUploaded() {
+  await Promise.all([store.refresh(), auth.refreshResources()])
+}
+
+async function onAnalyze(capture) {
+  await store.analyze(capture.id)
+  await auth.refreshResources()
+}
+
+async function onDelete(capture) {
   if (window.confirm(`Delete ${capture.original_filename} and its analysis permanently?`)) {
-    store.remove(capture.id)
+    await store.remove(capture.id)
+    await auth.refreshResources()
   }
 }
 </script>
 
 <template>
   <div class="space-y-6">
-    <UploadPanel @uploaded="store.refresh()" />
+    <UploadPanel @uploaded="onUploaded" />
 
     <AlertBanner v-if="store.actionError" kind="error">{{ store.actionError }}</AlertBanner>
 
@@ -86,7 +98,7 @@ function onDelete(capture) {
       <template v-else>
         <CaptureHistoryTable
           :captures="store.items"
-          @analyze="(capture) => store.analyze(capture.id)"
+          @analyze="onAnalyze"
           @delete="onDelete"
         />
         <PaginationBar

@@ -3,7 +3,7 @@ from flask_login import current_user, login_required, login_user, logout_user
 from flask_wtf.csrf import generate_csrf
 
 from app.api import api_error
-from app.services import auth_service
+from app.services import activity_service, auth_service
 from app.services.auth_service import (
     DnsTemporaryFailureError,
     DuplicateUserError,
@@ -131,6 +131,13 @@ def register():
 
     session.clear()
     login_user(user)
+    activity_service.record_event(
+        user.id,
+        "auth.register",
+        f"Account created (plan: {user.plan.value})",
+        level="success",
+        details={"plan": user.plan.value},
+    )
     return jsonify({"user": user.to_dict()}), 201
 
 
@@ -157,6 +164,13 @@ def login():
         return api_error(401, "Invalid email or password.")
     session.clear()  # drop any pre-login session state
     login_user(user)
+    activity_service.record_event(
+        user.id,
+        "auth.login",
+        f"User logged in (plan: {user.plan.value})",
+        level="info",
+        details={"plan": user.plan.value},
+    )
     return jsonify({"user": user.to_dict()})
 
 

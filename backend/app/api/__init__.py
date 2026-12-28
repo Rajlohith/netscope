@@ -21,6 +21,7 @@ def register_api(app: Flask) -> None:
     from app.api.auth import bp as auth_bp
     from app.api.captures import bp as captures_bp
     from app.api.dashboard import bp as dashboard_bp
+    from app.api.events import bp as events_bp
     from app.api.health import bp as health_bp
     from app.api.reports import bp as reports_bp
     from app.extensions import login_manager
@@ -31,6 +32,7 @@ def register_api(app: Flask) -> None:
     app.register_blueprint(analysis_bp, url_prefix=f"{API_PREFIX}/captures")
     app.register_blueprint(advanced_bp, url_prefix=f"{API_PREFIX}/captures")
     app.register_blueprint(dashboard_bp, url_prefix=API_PREFIX)
+    app.register_blueprint(events_bp, url_prefix=f"{API_PREFIX}/events")
     app.register_blueprint(reports_bp, url_prefix=f"{API_PREFIX}/captures")
     _register_error_handlers(app)
 

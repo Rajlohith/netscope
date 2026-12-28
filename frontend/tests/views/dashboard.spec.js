@@ -3,16 +3,44 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '@/api/errors'
 import DashboardView from '@/views/DashboardView.vue'
+import { useAuthStore } from '@/stores/auth'
 
 import { dashboard } from '../fixtures'
 import { ID, mountAt, settle, text } from '../helpers'
 
 vi.mock('@/api/dashboard', () => ({ dashboardApi: { overview: vi.fn(), compare: vi.fn() } }))
+vi.mock('@/api/events', () => ({ eventsApi: { list: vi.fn() } }))
+vi.mock('@/api/auth', () => ({ authApi: { me: vi.fn(), login: vi.fn(), register: vi.fn(), validateEmail: vi.fn(), logout: vi.fn() } }))
 const { dashboardApi } = await import('@/api/dashboard')
+const { eventsApi } = await import('@/api/events')
+const { authApi } = await import('@/api/auth')
 
 const stat = (wrapper, label) => wrapper.get(`[data-stat="${label}"]`).text()
 
-beforeEach(() => vi.clearAllMocks())
+const sampleResources = {
+  plan: 'free',
+  limits: {
+    plan: 'free',
+    storage_quota_bytes: 500 * 1024 * 1024,
+    max_concurrent_analyses: 1,
+    memory_limit_bytes: 512 * 1024 * 1024,
+    cpu_limit: 0.5,
+    priority: 'normal',
+  },
+  usage: {
+    storage_used_bytes: 100 * 1024 * 1024,
+    storage_remaining_bytes: 400 * 1024 * 1024,
+    active_analyses: 0,
+    queued_analyses: 0,
+    processing_analyses: 0,
+  },
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  eventsApi.list.mockResolvedValue({ items: [], limit: 50, total: 0 })
+  authApi.me.mockResolvedValue({ user: { id: '1', email: 'alice@example.com' }, resources: sampleResources })
+})
 afterEach(() => vi.useRealTimers())
 
 describe('DashboardView', () => {
@@ -117,5 +145,48 @@ describe('DashboardView', () => {
     await vi.advanceTimersByTimeAsync(2600)
     expect(stat(wrapper, 'Total captures')).toBe('2')
     expect(wrapper.find('[data-state="error"]').exists()).toBe(false)
+  })
+
+  it('displays the resource panel and live activity terminal with Clear Display', async () => {
+    dashboardApi.overview.mockResolvedValue(dashboard())
+    eventsApi.list.mockResolvedValue({
+      items: [
+        {
+          id: 'evt-1',
+          event_type: 'auth.login',
+          level: 'info',
+          message: 'User logged in (plan: free)',
+          created_at: '2026-12-28T17:00:00.123000+00:00',
+        },
+        {
+          id: 'evt-2',
+          event_type: 'analysis.completed',
+          level: 'success',
+          message: 'Analysis completed (abcd1234, 42 packets)',
+          created_at: '2026-12-28T17:00:02.456000+00:00',
+        },
+      ],
+      limit: 50,
+      total: 2,
+    })
+
+    const { wrapper } = await mountAt(DashboardView, '/dashboard')
+    await settle()
+
+    expect(useAuthStore().resources.plan).toBe('free')
+    expect(wrapper.get('[data-testid="plan-badge"]').text()).toBe('Free plan')
+    expect(wrapper.get('[data-testid="storage-usage"]').text()).toContain('100 MB / 500 MB')
+    expect(wrapper.get('[data-testid="active-analyses"]').text()).toBe('0 / 1')
+    expect(wrapper.get('[data-testid="queued-analyses"]').text()).toContain('0 queued')
+    expect(wrapper.get('[data-testid="compute-limits"]').text()).toContain('0.5 CPU')
+    expect(wrapper.get('[data-testid="compute-limits"]').text()).toContain('512 MiB')
+
+    expect(wrapper.get('[data-testid="activity-terminal"]').text()).toContain('User logged in')
+    expect(wrapper.get('[data-testid="activity-terminal"]').text()).toContain('Analysis completed')
+    expect(wrapper.get('[data-testid="terminal-count"]').text()).toBe('2 events')
+
+    await wrapper.get('[data-testid="terminal-clear-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="terminal-empty"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="terminal-count"]').text()).toBe('0 events')
   })
 })

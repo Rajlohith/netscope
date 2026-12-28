@@ -5,11 +5,12 @@ from app.orm.advanced import (
     TcpConnectionRecord, TcpIndicatorRecord,
 )
 from app.orm.analysis import AnalysisResult, FlowRecord, PacketRecord
+from app.orm.activity_event import ActivityEvent
 from app.orm.capture import CaptureRecord
 from app.orm.user import User
 
 __all__ = [
-    "AdvancedAnalysis", "AnalysisResult", "AnomalyFindingRecord", "CaptureRecord",
-    "DnsTransactionRecord", "FlowRecord", "IpPairRecord", "IpTrafficRecord", "PacketRecord",
-    "TcpConnectionRecord", "TcpIndicatorRecord", "User",
+    "ActivityEvent", "AdvancedAnalysis", "AnalysisResult", "AnomalyFindingRecord",
+    "CaptureRecord", "DnsTransactionRecord", "FlowRecord", "IpPairRecord",
+    "IpTrafficRecord", "PacketRecord", "TcpConnectionRecord", "TcpIndicatorRecord", "User",
 ]

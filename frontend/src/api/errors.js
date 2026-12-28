@@ -39,6 +39,7 @@ export class ApiError extends Error {
     suggestion = null,
     retryAfter = 0,
     email = '',
+    capture = null,
     kind = 'http',
     cause,
   } = {}) {
@@ -50,6 +51,7 @@ export class ApiError extends Error {
     this.suggestion = suggestion
     this.retryAfter = retryAfter
     this.email = email
+    this.capture = capture
     this.kind = kind
   }
 
@@ -99,6 +101,7 @@ export function toApiError(error) {
       suggestion: envelope?.suggestion ?? null,
       retryAfter: Number(envelope?.retry_after || 0),
       email: typeof envelope?.email === 'string' ? envelope.email : '',
+      capture: envelope?.capture ?? null,
       cause: error,
     })
   }
