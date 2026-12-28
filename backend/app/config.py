@@ -115,6 +115,23 @@ class Config:
     PASSWORD_HASH_METHOD = os.environ.get("NETSCOPE_PASSWORD_HASH_METHOD", "scrypt:32768:8:1")
     PASSWORD_BLOCKLIST_FILE = os.environ.get("NETSCOPE_PASSWORD_BLOCKLIST_FILE") or None
 
+    # Manual Free-to-Pro upgrade request settings (no payment gateway, no secrets).
+    EVIDENCE_FOLDER = os.environ.get(
+        "NETSCOPE_EVIDENCE_FOLDER",
+        str(Path(__file__).resolve().parent.parent / "instance" / "payment_evidence"),
+    )
+    MAX_PAYMENT_EVIDENCE_BYTES = _int_env("NETSCOPE_MAX_PAYMENT_EVIDENCE_BYTES", 5 * 1024 * 1024)
+    ALLOWED_EVIDENCE_EXTENSIONS = (".png", ".jpg", ".jpeg")
+    ALLOWED_EVIDENCE_MIME_TYPES = ("image/png", "image/jpeg")
+    PRO_UPI_ID = os.environ.get("NETSCOPE_PRO_UPI_ID", "").strip()
+    PRO_PRICE_LABEL = os.environ.get("NETSCOPE_PRO_PRICE_LABEL", "").strip()
+    PRO_PAYMENT_INSTRUCTIONS = os.environ.get(
+        "NETSCOPE_PRO_PAYMENT_INSTRUCTIONS",
+        "Complete the transfer using the UPI ID or QR code above, then submit your optional UTR/transaction reference and payment screenshot for manual review.",
+    ).strip()
+    PRO_PAYMENT_QR_PATH = os.environ.get("NETSCOPE_PRO_PAYMENT_QR_PATH", "").strip() or None
+    PRO_PAYMENT_QR_URL = os.environ.get("NETSCOPE_PRO_PAYMENT_QR_URL", "").strip() or None
+
 
 class DevelopmentConfig(Config):
     ENV_NAME = "development"
@@ -132,6 +149,7 @@ class TestingConfig(Config):
     WTF_CSRF_ENABLED = False
     SESSION_COOKIE_SECURE = False
     UPLOAD_FOLDER = os.path.join(tempfile.gettempdir(), "netscope-test-uploads")
+    EVIDENCE_FOLDER = os.path.join(tempfile.gettempdir(), "netscope-test-evidence")
     DNS_CHECK_ENABLED = False
     RATE_LIMIT_ENABLED = False
 

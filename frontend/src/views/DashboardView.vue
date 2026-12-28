@@ -10,6 +10,7 @@ import ActivityTerminal from '@/components/dashboard/ActivityTerminal.vue'
 import RecentSessionsTable from '@/components/dashboard/RecentSessionsTable.vue'
 import ResourcePanel from '@/components/dashboard/ResourcePanel.vue'
 import StatusSummary from '@/components/dashboard/StatusSummary.vue'
+import UpgradeRequestCard from '@/components/dashboard/UpgradeRequestCard.vue'
 import { usePolling } from '@/composables/usePolling'
 import { useActivityStore } from '@/stores/activity'
 import { useAuthStore } from '@/stores/auth'
@@ -66,6 +67,8 @@ onBeforeUnmount(() => {
     </div>
 
     <ResourcePanel v-if="auth.resources" :resources="auth.resources" />
+
+    <UpgradeRequestCard />
 
     <ActivityTerminal
       :events="activity.visibleItems"

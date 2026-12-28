@@ -10,9 +10,11 @@ import { ID, mountAt, settle, text } from '../helpers'
 
 vi.mock('@/api/dashboard', () => ({ dashboardApi: { overview: vi.fn(), compare: vi.fn() } }))
 vi.mock('@/api/events', () => ({ eventsApi: { list: vi.fn() } }))
+vi.mock('@/api/upgradeRequests', () => ({ upgradeRequestsApi: { list: vi.fn(), create: vi.fn() } }))
 vi.mock('@/api/auth', () => ({ authApi: { me: vi.fn(), login: vi.fn(), register: vi.fn(), validateEmail: vi.fn(), logout: vi.fn() } }))
 const { dashboardApi } = await import('@/api/dashboard')
 const { eventsApi } = await import('@/api/events')
+const { upgradeRequestsApi } = await import('@/api/upgradeRequests')
 const { authApi } = await import('@/api/auth')
 
 const stat = (wrapper, label) => wrapper.get(`[data-stat="${label}"]`).text()
@@ -39,6 +41,19 @@ const sampleResources = {
 beforeEach(() => {
   vi.clearAllMocks()
   eventsApi.list.mockResolvedValue({ items: [], limit: 50, total: 0 })
+  upgradeRequestsApi.list.mockResolvedValue({
+    items: [],
+    payment_info: {
+      upi_id: 'netscope-demo@upi',
+      price_label: 'INR 299 / month',
+      instructions: 'Pay via UPI and upload your receipt.',
+      has_qr_image: true,
+      qr_url: '/api/v1/upgrade-requests/payment-info/qr',
+      max_evidence_bytes: 5 * 1024 * 1024,
+      allowed_extensions: ['.png', '.jpg', '.jpeg'],
+      allowed_mime_types: ['image/png', 'image/jpeg'],
+    },
+  })
   authApi.me.mockResolvedValue({ user: { id: '1', email: 'alice@example.com' }, resources: sampleResources })
 })
 afterEach(() => vi.useRealTimers())
@@ -188,5 +203,42 @@ describe('DashboardView', () => {
     await wrapper.get('[data-testid="terminal-clear-btn"]').trigger('click')
     expect(wrapper.find('[data-testid="terminal-empty"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="terminal-count"]').text()).toBe('0 events')
+  })
+
+  it('displays UPI payment instructions, submits upgrade request, and shows pending status', async () => {
+    dashboardApi.overview.mockResolvedValue(dashboard())
+    upgradeRequestsApi.create.mockResolvedValue({
+      request: {
+        id: '11111111-2222-3333-4444-555555555555',
+        requested_plan: 'pro',
+        status: 'pending',
+        transaction_reference: 'UTR123456',
+        has_evidence: true,
+        evidence_filename: 'receipt.png',
+        evidence_content_type: 'image/png',
+        evidence_size_bytes: 2048,
+        evidence_url: '/api/v1/upgrade-requests/11111111-2222-3333-4444-555555555555/evidence',
+        rejection_reason: null,
+        created_at: '2026-12-28T17:10:00+00:00',
+        reviewed_at: null,
+      },
+    })
+
+    const { wrapper } = await mountAt(DashboardView, '/dashboard')
+    await settle()
+
+    expect(wrapper.get('[data-testid="upi-id"]').text()).toBe('netscope-demo@upi')
+    expect(wrapper.get('[data-testid="payment-qr"] img').attributes('src')).toBe('/api/v1/upgrade-requests/payment-info/qr')
+
+    await wrapper.get('#upgrade-utr').setValue('UTR123456')
+    await wrapper.get('[data-testid="upgrade-request-form"]').trigger('submit')
+    await settle()
+
+    expect(upgradeRequestsApi.create).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="upgrade-request-form"]').exists()).toBe(false)
+    expect(wrapper.get('[data-request-status="pending"]').text()).toContain('UTR123456')
+    expect(wrapper.get('[data-testid="evidence-preview"] img').attributes('src')).toBe(
+      '/api/v1/upgrade-requests/11111111-2222-3333-4444-555555555555/evidence',
+    )
   })
 })

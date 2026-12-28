@@ -13,6 +13,7 @@ def app(tmp_path):
     class Cfg(TestingConfig):
         SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'test.db'}"
         UPLOAD_FOLDER = str(tmp_path / "uploads")
+        EVIDENCE_FOLDER = str(tmp_path / "evidence")
 
     rate_limiter.reset()
     app = create_app(Cfg)
