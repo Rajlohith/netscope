@@ -14,7 +14,7 @@ from app.extensions import db
 from app.models.capture import CaptureStatus
 from app.orm import CaptureRecord, User
 from app.plans import MB, get_plan_limits
-from app.services import activity_service, capture_storage, resource_service
+from app.services import activity_service, capture_storage, k8s_worker_manager, resource_service
 from app.services.capture_storage import UploadRejected
 
 logger = logging.getLogger(__name__)
@@ -184,6 +184,7 @@ def create_capture(user: User, upload: FileStorage | None, analyze: bool = True)
         raise
 
     new_used = latest_used + stored.size_bytes
+    k8s_worker_manager.touch_user_activity(user.id)
     short_id = str(record.id)[:8]
     activity_service.record_event(
         user.id,
@@ -305,6 +306,9 @@ def queue_analysis(record: CaptureRecord) -> None:
             "for uploaded or failed captures."
         )
 
+    target_queue = k8s_worker_manager.queue_for_user(owner.id)
+    k8s_worker_manager.touch_user_activity(owner.id)
+
     short_id = str(record.id)[:8]
     activity_service.record_event(
         owner.id,
@@ -312,18 +316,19 @@ def queue_analysis(record: CaptureRecord) -> None:
         f"Analysis submitted for capture {short_id}",
         level="info",
         capture_id=record.id,
-        details={"plan": limits.plan.value},
+        details={"plan": limits.plan.value, "queue": target_queue},
     )
     activity_service.record_event(
         owner.id,
         "job.queued",
-        f"Job queued ({short_id}, plan={limits.plan.value}, priority={limits.priority}, celery_priority={limits.celery_priority})",
+        f"Job queued ({short_id}, plan={limits.plan.value}, priority={limits.priority}, celery_priority={limits.celery_priority}, queue={target_queue})",
         level="info",
         capture_id=record.id,
         details={
             "plan": limits.plan.value,
             "priority": limits.priority,
             "celery_priority": limits.celery_priority,
+            "queue": target_queue,
         },
     )
 
@@ -331,6 +336,7 @@ def queue_analysis(record: CaptureRecord) -> None:
         analyze_capture.apply_async(
             args=[str(record.id)],
             task_id=task_id,
+            queue=target_queue,
             priority=limits.celery_priority,
             retry=True,
             retry_policy={"max_retries": 2, "interval_start": 0, "interval_step": 0.3},

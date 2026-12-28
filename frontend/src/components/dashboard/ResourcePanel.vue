@@ -66,6 +66,15 @@ const priorityLabel = computed(() => (limits.value.priority === 'high' ? 'High' 
 
 const atStorageLimit = computed(() => storageQuota.value > 0 && storageUsed.value >= storageQuota.value)
 const atConcurrencyLimit = computed(() => maxConcurrent.value > 0 && activeAnalyses.value >= maxConcurrent.value)
+
+const worker = computed(() => props.resources.worker || null)
+const WORKER_STYLES = {
+  ready: { label: 'Ready', badge: 'bg-green-50 text-green-700 ring-green-600/20', dot: 'bg-green-500' },
+  starting: { label: 'Starting', badge: 'bg-amber-50 text-amber-800 ring-amber-600/20', dot: 'bg-amber-500 animate-pulse' },
+  stopping: { label: 'Stopping', badge: 'bg-slate-100 text-slate-700 ring-slate-500/20', dot: 'bg-slate-500' },
+  unavailable: { label: 'Unavailable', badge: 'bg-slate-100 text-slate-600 ring-slate-500/20', dot: 'bg-slate-400' },
+}
+const workerMeta = computed(() => WORKER_STYLES[worker.value?.status] || WORKER_STYLES.unavailable)
 </script>
 
 <template>
@@ -75,17 +84,29 @@ const atConcurrencyLimit = computed(() => maxConcurrent.value > 0 && activeAnaly
     data-testid="resource-panel"
   >
     <template #actions>
-      <span
-        data-testid="plan-badge"
-        class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset"
-        :class="
-          isPro
-            ? 'bg-indigo-50 text-indigo-700 ring-indigo-600/20'
-            : 'bg-slate-100 text-slate-700 ring-slate-500/20'
-        "
-      >
-        {{ planLabel }} plan
-      </span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          v-if="worker"
+          data-testid="worker-status-badge"
+          class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ring-inset"
+          :class="workerMeta.badge"
+          :title="worker.error || `Analysis environment: ${workerMeta.label}`"
+        >
+          <span class="h-1.5 w-1.5 rounded-full" :class="workerMeta.dot" aria-hidden="true" />
+          Worker: {{ workerMeta.label }}
+        </span>
+        <span
+          data-testid="plan-badge"
+          class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset"
+          :class="
+            isPro
+              ? 'bg-indigo-50 text-indigo-700 ring-indigo-600/20'
+              : 'bg-slate-100 text-slate-700 ring-slate-500/20'
+          "
+        >
+          {{ planLabel }} plan
+        </span>
+      </div>
     </template>
 
     <div class="space-y-4">

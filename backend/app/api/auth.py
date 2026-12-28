@@ -3,7 +3,7 @@ from flask_login import current_user, login_required, login_user, logout_user
 from flask_wtf.csrf import generate_csrf
 
 from app.api import api_error
-from app.services import activity_service, auth_service
+from app.services import activity_service, auth_service, k8s_worker_manager
 from app.services.auth_service import (
     DnsTemporaryFailureError,
     DuplicateUserError,
@@ -138,6 +138,7 @@ def register():
         level="success",
         details={"plan": user.plan.value},
     )
+    k8s_worker_manager.ensure_user_worker(user)
     return jsonify({"user": user.to_dict()}), 201
 
 
@@ -171,6 +172,7 @@ def login():
         level="info",
         details={"plan": user.plan.value},
     )
+    k8s_worker_manager.ensure_user_worker(user)
     return jsonify({"user": user.to_dict()})
 
 
@@ -184,7 +186,9 @@ def logout():
 @bp.get("/me")
 @login_required
 def me():
+    resources = get_user_resource_summary(current_user)
+    resources["worker"] = k8s_worker_manager.get_worker_status(current_user, refresh=True)
     return jsonify({
         "user": current_user.to_dict(),
-        "resources": get_user_resource_summary(current_user),
+        "resources": resources,
     })

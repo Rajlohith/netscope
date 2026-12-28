@@ -5,7 +5,7 @@ from flask import Flask
 
 from app.orm import UpgradeRequestStatus
 from app.plans import UserPlan
-from app.services import evidence_storage, upgrade_service
+from app.services import evidence_storage, k8s_worker_manager, upgrade_service
 from app.services.resource_service import set_user_plan
 from app.services.upgrade_service import (
     UpgradeRequestConflict,
@@ -78,3 +78,21 @@ def register_cli(app: Flask) -> None:
         except (ValueError, LookupError, UpgradeRequestConflict, UpgradeRequestValidationError) as exc:
             raise click.ClickException(str(exc)) from exc
         click.echo(f"Rejected upgrade request {req.id}: {req.rejection_reason}")
+
+    @app.cli.command("workers-cleanup")
+    def workers_cleanup_command() -> None:
+        """Stop idle per-user Kubernetes worker Pods that have no active jobs."""
+        summary = k8s_worker_manager.cleanup_idle_workers()
+        click.echo(
+            f"Checked {summary['checked']} pod(s): deleted={summary['deleted']}, "
+            f"skipped_active={summary['skipped_active']}, errors={summary['errors']}."
+        )
+
+    @app.cli.command("workers-reconcile")
+    def workers_reconcile_command() -> None:
+        """Reconcile DB worker records against live Kubernetes Pods and pending plan changes."""
+        summary = k8s_worker_manager.reconcile_user_workers()
+        click.echo(
+            f"Reconciled {summary['reconciled']} worker(s): "
+            f"replaced={summary['replaced']}, unavailable={summary['unavailable']}."
+        )

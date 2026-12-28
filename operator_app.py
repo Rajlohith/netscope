@@ -137,6 +137,11 @@ class UserSnapshot:
     pending_request_count: int
     activity_event_count: int
     evidence_file_count: int
+    worker_pod_name: str = "—"
+    worker_status: str = "unavailable"
+    worker_cpu: str = "—"
+    worker_memory: str = "—"
+    worker_last_activity: str = "—"
 
 
 @dataclass(frozen=True)
@@ -192,7 +197,7 @@ class OperatorBackend:
         from sqlalchemy import func
 
         from app.extensions import db
-        from app.orm import ActivityEvent, CaptureRecord, UpgradeRequest, UpgradeRequestStatus
+        from app.orm import ActivityEvent, CaptureRecord, UpgradeRequest, UpgradeRequestStatus, UserWorker
         from app.plans import get_plan_limits
         from app.services import resource_service
 
@@ -232,6 +237,21 @@ class OperatorBackend:
             ).scalar_one()
         )
 
+        worker = db.session.get(UserWorker, user.id)
+        worker_pod = worker.pod_name if worker and worker.pod_name else "—"
+        worker_status = worker.status.value if worker else "unavailable"
+        worker_cpu = (
+            f"{worker.cpu_request} / {worker.cpu_limit}"
+            if worker and worker.cpu_request and worker.cpu_limit
+            else f"{limits.cpu_request_k8s} / {limits.cpu_limit_k8s}"
+        )
+        worker_memory = (
+            f"{worker.memory_request} / {worker.memory_limit}"
+            if worker and worker.memory_request and worker.memory_limit
+            else f"{limits.memory_request_k8s} / {limits.memory_limit_k8s}"
+        )
+        worker_last_activity = _format_dt(worker.last_activity_at) if worker else "—"
+
         return UserSnapshot(
             id=str(user.id),
             email=user.email,
@@ -250,6 +270,11 @@ class OperatorBackend:
             pending_request_count=pending_req_count,
             activity_event_count=event_count,
             evidence_file_count=evidence_count,
+            worker_pod_name=worker_pod,
+            worker_status=worker_status,
+            worker_cpu=worker_cpu,
+            worker_memory=worker_memory,
+            worker_last_activity=worker_last_activity,
         )
 
     # --- Dashboard ---
@@ -471,6 +496,11 @@ class OperatorBackend:
                             shutil.rmtree(user_dir)
                     except OSError as exc:
                         cleanup_errors.append(f"directory {uid}: {exc}")
+
+                # Safe best-effort removal of the user's dedicated K8s worker Pod (0 active jobs verified).
+                from app.services import k8s_worker_manager
+
+                k8s_worker_manager.delete_user_worker_if_safe(uid)
 
                 result = DeletionResult(
                     user_id=str(uid),
@@ -871,6 +901,10 @@ class OperatorApp:
             ("storage", "Storage Usage"),
             ("compute", "Compute Limits"),
             ("priority", "Scheduling Priority"),
+            ("worker_pod", "Worker Pod"),
+            ("worker_status", "Worker Status"),
+            ("worker_resources", "Pod CPU / Mem (req/lim)"),
+            ("worker_activity", "Worker Last Activity"),
             ("captures", "Captures"),
             ("active", "Active Analyses"),
             ("requests", "Upgrade Requests"),
@@ -1177,6 +1211,10 @@ class OperatorApp:
             f"{snap.cpu_limit} CPU · {_format_binary_bytes(snap.memory_limit_bytes)}"
         )
         self._user_detail_vars["priority"].set(snap.priority.title())
+        self._user_detail_vars["worker_pod"].set(snap.worker_pod_name)
+        self._user_detail_vars["worker_status"].set(snap.worker_status.title())
+        self._user_detail_vars["worker_resources"].set(f"{snap.worker_cpu} CPU · {snap.worker_memory}")
+        self._user_detail_vars["worker_activity"].set(snap.worker_last_activity)
         self._user_detail_vars["captures"].set(str(snap.capture_count))
         self._user_detail_vars["active"].set(
             f"{snap.active_analyses} ({snap.queued_analyses} queued, {snap.processing_analyses} processing)"

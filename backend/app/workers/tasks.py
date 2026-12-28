@@ -64,6 +64,24 @@ def analyze_capture(capture_id: str) -> None:
             capture_id=cid,
             details={"packet_count": packet_count},
         )
+        _sync_worker_if_plan_drifted(owner_id)
+
+
+def _sync_worker_if_plan_drifted(owner_id: uuid.UUID) -> None:
+    """Retry deferred worker replacement once the user's last active job finishes."""
+    try:
+        from app.orm import User, UserWorker
+        from app.services import k8s_worker_manager, resource_service
+
+        if resource_service.get_active_analysis_count(owner_id) > 0:
+            return
+        user = db.session.get(User, owner_id)
+        worker = db.session.get(UserWorker, owner_id)
+        if user is not None and worker is not None and worker.plan != user.plan:
+            k8s_worker_manager.sync_worker_for_user(user)
+    except Exception:  # noqa: BLE001 - never fail a completed analysis over reconciliation
+        db.session.rollback()
+        logger.debug("Deferred worker sync skipped for user %s", str(owner_id)[:8], exc_info=True)
 
 
 def _run_analysis(cid: uuid.UUID, path) -> int:
@@ -87,6 +105,7 @@ def _fail(cid, message: str, *, owner_id=None) -> None:
             level="error",
             capture_id=cid,
         )
+        _sync_worker_if_plan_drifted(owner_id)
 
 
 def _finish(cid, status, *, packet_count=None, error_message=None) -> None:

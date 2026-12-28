@@ -226,6 +226,9 @@ def approve_request(request_id: uuid.UUID | str) -> UpgradeRequest:
         level="success",
         details={"old_plan": old_plan, "plan": UserPlan.PRO.value},
     )
+    from app.services import k8s_worker_manager
+
+    k8s_worker_manager.sync_worker_for_user(owner)
     return req
 
 

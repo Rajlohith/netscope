@@ -84,6 +84,7 @@ def set_user_plan(email: str, plan: UserPlan | str) -> User:
     user.plan = resolved_plan
     db.session.commit()
     from app.services.activity_service import record_event
+    from app.services import k8s_worker_manager
 
     record_event(
         user.id,
@@ -92,4 +93,6 @@ def set_user_plan(email: str, plan: UserPlan | str) -> User:
         level="info",
         details={"old_plan": old_plan, "plan": resolved_plan.value},
     )
+    # Always reconcile so repeated calls are idempotent and heal any drifted UserWorker.
+    k8s_worker_manager.sync_worker_for_user(user)
     return user

@@ -132,6 +132,21 @@ class Config:
     PRO_PAYMENT_QR_PATH = os.environ.get("NETSCOPE_PRO_PAYMENT_QR_PATH", "").strip() or None
     PRO_PAYMENT_QR_URL = os.environ.get("NETSCOPE_PRO_PAYMENT_QR_URL", "").strip() or None
 
+    # Per-user dedicated Kubernetes worker Pods (disabled outside K8s by default).
+    PER_USER_WORKERS_ENABLED = os.environ.get("NETSCOPE_PER_USER_WORKERS_ENABLED", "false").lower() in ("true", "1", "yes")
+    USE_USER_QUEUES = os.environ.get("NETSCOPE_USE_USER_QUEUES", "false").lower() in ("true", "1", "yes")
+    FALLBACK_SHARED_QUEUE = os.environ.get("NETSCOPE_FALLBACK_SHARED_QUEUE", "celery").strip() or "celery"
+    K8S_NAMESPACE = os.environ.get("NETSCOPE_K8S_NAMESPACE", "netscope").strip() or "netscope"
+    K8S_API_URL = os.environ.get("NETSCOPE_K8S_API_URL", "").strip() or None
+    K8S_API_TIMEOUT_SECONDS = _float_env("NETSCOPE_K8S_API_TIMEOUT_SECONDS", 5.0)
+    WORKER_IMAGE = os.environ.get("NETSCOPE_WORKER_IMAGE", "netscope:local").strip() or "netscope:local"
+    WORKER_IMAGE_PULL_POLICY = os.environ.get("NETSCOPE_WORKER_IMAGE_PULL_POLICY", "IfNotPresent").strip() or "IfNotPresent"
+    WORKER_PVC_NAME = os.environ.get("NETSCOPE_WORKER_PVC_NAME", "uploads-pvc").strip() or "uploads-pvc"
+    WORKER_CONFIGMAP_NAME = os.environ.get("NETSCOPE_WORKER_CONFIGMAP_NAME", "netscope-config").strip() or "netscope-config"
+    WORKER_SECRET_NAME = os.environ.get("NETSCOPE_WORKER_SECRET_NAME", "netscope-secrets").strip() or "netscope-secrets"
+    WORKER_INACTIVITY_TIMEOUT_SECONDS = _int_env("NETSCOPE_WORKER_INACTIVITY_TIMEOUT_SECONDS", 600)
+    WORKER_CLEANUP_INTERVAL_SECONDS = _int_env("NETSCOPE_WORKER_CLEANUP_INTERVAL_SECONDS", 60)
+
 
 class DevelopmentConfig(Config):
     ENV_NAME = "development"

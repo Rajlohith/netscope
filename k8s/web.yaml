@@ -27,6 +27,7 @@ spec:
       labels:
         app: netscope-web
     spec:
+      serviceAccountName: netscope-web
       securityContext:
         runAsNonRoot: true
         runAsUser: 999
