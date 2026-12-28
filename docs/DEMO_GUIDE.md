@@ -1,5 +1,12 @@
 # NetScope — Live Demo Runbook
 
+**Automated launcher (optional):** Run `./full-demo.sh` from `~/Dev/netscope`. It runs preflight, Minikube/Metrics Server, concise Ansible deploy/verify, Prometheus/Grafana setup and port-forward, prints all access URLs (no browser is launched), displays worker and PCAP monitoring info without pausing, asks **one** question (`Run the Locust HPA demonstration? [y/N]`), and prints final status + links.
+- Configure Locust: `./full-demo.sh --users 200 --spawn-rate 15 --duration 2m` (defaults; or set `NETSCOPE_LOCUST_USERS`, `NETSCOPE_LOCUST_SPAWN_RATE`, `NETSCOPE_LOCUST_DURATION`).
+- Other flags: `--build-image`, `--skip-monitoring`, `--grafana-port <PORT>`.
+- Press `Ctrl+C` at any time to stop only script-started processes (Minikube, PVCs, Secrets, and DB data are never deleted or stopped automatically).
+
+To run every step manually instead, follow Steps 1–15 below:
+
 **Step 1 — Check tools**
 ```bash
 for cmd in minikube kubectl docker ansible-playbook diff openssl jq curl helm; do
@@ -112,14 +119,18 @@ Terminal 1 — watch HPA (`minReplicas=1`, `maxReplicas=5`, CPU target `50%`):
 ```bash
 kubectl get hpa netscope-web-hpa -n netscope -w
 ```
-Terminal 2 — generate HTTP load against the NodePort:
+Terminal 2 — watch `netscope-web` Pod replicas:
+```bash
+kubectl get pods -n netscope -l app=netscope-web -w
+```
+Terminal 3 — generate HTTP load against the NodePort using `.venv-locust/bin/locust`:
 ```bash
 cd ~/Dev/netscope
 APP_URL="http://$(minikube ip):$(kubectl get svc netscope-web -n netscope -o jsonpath='{.spec.ports[0].nodePort}')"
-locust -f load-testing/locustfile.py --host "$APP_URL" \
+.venv-locust/bin/locust -f load-testing/locustfile.py --host "$APP_URL" \
   --headless -u 50 -r 5 -t 2m
 ```
-*(Or run `./demo.sh` for the interactive browser control panel.)*
+*(To stop early, press `Ctrl+C` in Terminal 3. Once load stops, keep Terminals 1 and 2 open to observe scale-down after the `30s` stabilization window. Or run `./demo.sh` for the interactive browser control panel.)*
 
 **Step 13 — Show Grafana dashboard during and after load**
 Switch to the Grafana tab (`http://localhost:3000/d/netscope-autoscaling/netscope-kubernetes-autoscaling?from=now-30m&to=now&timezone=browser&refresh=5s`) and show:

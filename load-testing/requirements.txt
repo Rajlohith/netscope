@@ -1,0 +1,6 @@
+# Dedicated load-testing environment (kept separate from pyproject.toml so
+# gevent and other Locust dependencies cannot conflict with NetScope's .venv).
+# Recreate on another machine:
+#   python3 -m venv .venv-locust
+#   .venv-locust/bin/pip install -r load-testing/requirements.txt
+locust==2.48.0
