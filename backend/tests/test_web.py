@@ -117,18 +117,41 @@ def _token(client):
     return client.get("/api/v1/auth/csrf").get_json()["csrf_token"]
 
 
+def _verify_and_login_csrf(client, email, password):
+    from tests.conftest import extract_verification_token
+
+    backend = client.application.extensions["email_backend"]
+    raw_token = extract_verification_token(backend.sent[-1].text_body)
+    verified = client.post(
+        "/api/v1/auth/verify-email",
+        json={"token": raw_token},
+        headers={"X-CSRFToken": _token(client)},
+    )
+    assert verified.status_code == 200
+    logged_in = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+        headers={"X-CSRFToken": _token(client)},
+    )
+    assert logged_in.status_code == 200
+    return logged_in
+
+
 def test_register_login_logout_round_trip_with_csrf(csrf_app, make_client):
     client = make_client()
-    creds = {"email": "vue@example.com", "password": "correct-horse-battery"}
+    creds = {"email": "vue@example.com", "password": "Tr0ub4dor&Horse!"}
 
     missing = client.post("/api/v1/auth/register", json=creds)  # no token
     assert missing.status_code == 400 and "CSRF" in missing.get_json()["error"]["message"]
 
     registered = client.post("/api/v1/auth/register", json=creds, headers={"X-CSRFToken": _token(client)})
-    assert registered.status_code == 201
+    assert registered.status_code == 202
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+    _verify_and_login_csrf(client, creds["email"], creds["password"])
     assert client.get("/api/v1/auth/me").get_json()["user"]["email"] == "vue@example.com"
 
-    # Registration replaced the session, so the old token is no longer valid for it...
+    # Reject a bad CSRF token...
     stale = client.post("/api/v1/auth/logout", headers={"X-CSRFToken": "not-the-token"})
     assert stale.status_code == 400
     # ...and a fresh one works.
@@ -150,17 +173,22 @@ def test_registration_errors_expose_per_field_messages(csrf_app, make_client):
     errors = response.get_json()["error"]["errors"]
     assert response.status_code == 400 and set(errors) == {"email", "password"}
     again = make_client()
-    ok = {"email": "dup@example.com", "password": "correct-horse-battery"}
-    assert again.post("/api/v1/auth/register", json=ok, headers={"X-CSRFToken": _token(again)}).status_code == 201
+    ok = {"email": "dup@example.com", "password": "Tr0ub4dor&Horse!"}
+    first = again.post("/api/v1/auth/register", json=ok, headers={"X-CSRFToken": _token(again)})
+    assert first.status_code == 202
     other = make_client()
-    assert other.post("/api/v1/auth/register", json=ok, headers={"X-CSRFToken": _token(other)}).status_code == 409
+    # Duplicate registration returns the same generic 202 (enumeration protection).
+    second = other.post("/api/v1/auth/register", json=ok, headers={"X-CSRFToken": _token(other)})
+    assert second.status_code == 202
+    assert second.get_json() == first.get_json()
 
 
 def test_upload_and_delete_require_the_csrf_header(csrf_app, make_client, pcap_bytes):
     client = make_client()
     register_headers = {"X-CSRFToken": _token(client)}
-    client.post("/api/v1/auth/register", json={"email": "up@example.com", "password": "correct-horse-battery"},
-                headers=register_headers)
+    creds = {"email": "up@example.com", "password": "Tr0ub4dor&Horse!"}
+    client.post("/api/v1/auth/register", json=creds, headers=register_headers)
+    _verify_and_login_csrf(client, creds["email"], creds["password"])
 
     def post_file(headers):
         return client.post("/api/v1/captures", data={"file": (io.BytesIO(pcap_bytes), "a.pcap")},

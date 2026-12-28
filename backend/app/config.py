@@ -96,6 +96,39 @@ class Config:
     # Set to "false" only when serving over plain HTTP (the local Minikube demo).
     SESSION_COOKIE_SECURE = os.environ.get("NETSCOPE_COOKIE_SECURE", "true").lower() != "false"
 
+    # Email delivery (SMTP) configuration — never hardcode credentials or secrets.
+    MAIL_SERVER = os.environ.get("NETSCOPE_MAIL_SERVER") or None
+    MAIL_PORT = _int_env("NETSCOPE_MAIL_PORT", 587)
+    MAIL_USE_TLS = os.environ.get("NETSCOPE_MAIL_USE_TLS", "true").lower() not in ("false", "0", "no")
+    MAIL_USERNAME = os.environ.get("NETSCOPE_MAIL_USERNAME") or None
+    MAIL_PASSWORD = os.environ.get("NETSCOPE_MAIL_PASSWORD") or None
+    MAIL_DEFAULT_SENDER = os.environ.get("NETSCOPE_MAIL_DEFAULT_SENDER", "noreply@netscope.local")
+    MAIL_TIMEOUT_SECONDS = _float_env("NETSCOPE_MAIL_TIMEOUT_SECONDS", 10.0)
+    PUBLIC_URL = os.environ.get("NETSCOPE_PUBLIC_URL", "http://localhost:5173")
+
+    # Email validation & verification settings.
+    VERIFICATION_TOKEN_TTL_HOURS = _int_env("NETSCOPE_VERIFICATION_TOKEN_TTL_HOURS", 24)
+    DNS_CHECK_ENABLED = os.environ.get("NETSCOPE_DNS_CHECK_ENABLED", "true").lower() not in ("false", "0", "no")
+    DNS_CHECK_TIMEOUT_SECONDS = _float_env("NETSCOPE_DNS_CHECK_TIMEOUT_SECONDS", 3.0)
+
+    # Rate limits for registration / login / resend / live email validation.
+    RATE_LIMIT_ENABLED = os.environ.get("NETSCOPE_RATE_LIMIT_ENABLED", "true").lower() not in ("false", "0", "no")
+    REGISTER_RATE_LIMIT_IP = _int_env("NETSCOPE_REGISTER_RATE_LIMIT_IP", 10)
+    REGISTER_RATE_LIMIT_EMAIL = _int_env("NETSCOPE_REGISTER_RATE_LIMIT_EMAIL", 5)
+    REGISTER_RATE_WINDOW_SECONDS = _int_env("NETSCOPE_REGISTER_RATE_WINDOW_SECONDS", 900)
+    LOGIN_RATE_LIMIT_IP = _int_env("NETSCOPE_LOGIN_RATE_LIMIT_IP", 20)
+    LOGIN_RATE_LIMIT_EMAIL = _int_env("NETSCOPE_LOGIN_RATE_LIMIT_EMAIL", 8)
+    LOGIN_RATE_WINDOW_SECONDS = _int_env("NETSCOPE_LOGIN_RATE_WINDOW_SECONDS", 900)
+    RESEND_RATE_LIMIT_IP = _int_env("NETSCOPE_RESEND_RATE_LIMIT_IP", 10)
+    RESEND_RATE_LIMIT_EMAIL = _int_env("NETSCOPE_RESEND_RATE_LIMIT_EMAIL", 3)
+    RESEND_RATE_WINDOW_SECONDS = _int_env("NETSCOPE_RESEND_RATE_WINDOW_SECONDS", 900)
+    VALIDATE_EMAIL_RATE_LIMIT_IP = _int_env("NETSCOPE_VALIDATE_EMAIL_RATE_LIMIT_IP", 60)
+    VALIDATE_EMAIL_RATE_WINDOW_SECONDS = _int_env("NETSCOPE_VALIDATE_EMAIL_RATE_WINDOW_SECONDS", 60)
+
+    # Password hashing & optional offline compromised-password blocklist.
+    PASSWORD_HASH_METHOD = os.environ.get("NETSCOPE_PASSWORD_HASH_METHOD", "scrypt:32768:8:1")
+    PASSWORD_BLOCKLIST_FILE = os.environ.get("NETSCOPE_PASSWORD_BLOCKLIST_FILE") or None
+
 
 class DevelopmentConfig(Config):
     ENV_NAME = "development"
@@ -113,6 +146,8 @@ class TestingConfig(Config):
     WTF_CSRF_ENABLED = False
     SESSION_COOKIE_SECURE = False
     UPLOAD_FOLDER = os.path.join(tempfile.gettempdir(), "netscope-test-uploads")
+    DNS_CHECK_ENABLED = False
+    RATE_LIMIT_ENABLED = False
 
 
 class ProductionConfig(Config):

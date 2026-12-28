@@ -31,12 +31,25 @@ export class ApiError extends Error {
    * @param {'http'|'network'|'timeout'|'canceled'|'unknown'} [details.kind]
    * @param {unknown} [details.cause]
    */
-  constructor({ message, status = 0, reason = '', errors = null, kind = 'http', cause } = {}) {
+  constructor({
+    message,
+    status = 0,
+    reason = '',
+    errors = null,
+    suggestion = null,
+    retryAfter = 0,
+    email = '',
+    kind = 'http',
+    cause,
+  } = {}) {
     super(message, { cause })
     this.name = 'ApiError'
     this.status = status
     this.reason = reason
     this.errors = errors
+    this.suggestion = suggestion
+    this.retryAfter = retryAfter
+    this.email = email
     this.kind = kind
   }
 
@@ -81,8 +94,11 @@ export function toApiError(error) {
     return new ApiError({
       message,
       status: response.status,
-      reason: envelope?.name || response.statusText || '',
+      reason: envelope?.reason || envelope?.name || response.statusText || '',
       errors: envelope?.errors ?? null,
+      suggestion: envelope?.suggestion ?? null,
+      retryAfter: Number(envelope?.retry_after || 0),
+      email: typeof envelope?.email === 'string' ? envelope.email : '',
       cause: error,
     })
   }

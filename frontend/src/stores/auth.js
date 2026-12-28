@@ -54,7 +54,10 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function register(credentials) {
     const data = await authApi.register(credentials)
-    setUser(data.user)
+    if (data?.user && !data?.verification_required) {
+      setUser(data.user)
+    }
+    return data
   }
 
   async function signOut() {
