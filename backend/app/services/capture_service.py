@@ -13,7 +13,8 @@ from werkzeug.utils import secure_filename
 from app.extensions import db
 from app.models.capture import CaptureStatus
 from app.orm import CaptureRecord, User
-from app.services import capture_storage
+from app.plans import MB, get_plan_limits
+from app.services import capture_storage, resource_service
 from app.services.capture_storage import UploadRejected
 
 logger = logging.getLogger(__name__)
@@ -29,15 +30,87 @@ class QueueUnavailable(Exception):
     """The job could not be handed to the broker."""
 
 
+class StorageQuotaExceeded(UploadRejected):
+    """Uploading the capture would exceed the user's plan storage quota."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        plan: str,
+        storage_used_bytes: int,
+        storage_quota_bytes: int,
+    ):
+        super().__init__(message, status_code=413, reason="storage_quota_exceeded")
+        self.plan = plan
+        self.storage_used_bytes = storage_used_bytes
+        self.storage_quota_bytes = storage_quota_bytes
+
+
+class ConcurrencyLimitExceeded(Exception):
+    """The user has reached their plan's concurrent analysis limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        plan: str,
+        active_analyses: int,
+        max_concurrent_analyses: int,
+        record: CaptureRecord | None = None,
+    ):
+        super().__init__(message)
+        self.plan = plan
+        self.active_analyses = active_analyses
+        self.max_concurrent_analyses = max_concurrent_analyses
+        self.record = record
+
+
+def _format_storage_mb(num_bytes: int) -> str:
+    mb = num_bytes / MB
+    if mb >= 1024 and num_bytes % (1024 * MB) == 0:
+        return f"{num_bytes // (1024 * MB)} GB"
+    return f"{mb:.0f} MB" if mb == int(mb) else f"{mb:.1f} MB"
+
+
+def _storage_quota_error(plan_name: str, used_bytes: int, quota_bytes: int) -> StorageQuotaExceeded:
+    return StorageQuotaExceeded(
+        f"Storage quota exceeded for your {plan_name.title()} plan "
+        f"({_format_storage_mb(used_bytes)} used of {_format_storage_mb(quota_bytes)}). "
+        "Delete existing captures to free space.",
+        plan=plan_name,
+        storage_used_bytes=used_bytes,
+        storage_quota_bytes=quota_bytes,
+    )
+
+
 def create_capture(user: User, upload: FileStorage | None, analyze: bool = True) -> CaptureRecord:
     if upload is None or not upload.filename:
         raise UploadRejected("No file was uploaded.")
     if not capture_storage.has_allowed_extension(upload.filename):
         raise UploadRejected("Unsupported file type. Upload a .pcap or .pcapng file.")
 
+    limits = get_plan_limits(user.plan)
+    used_bytes = resource_service.get_storage_used_bytes(user.id)
+    remaining_bytes = limits.storage_quota_bytes - used_bytes
+    quota_exc = _storage_quota_error(limits.plan.value, used_bytes, limits.storage_quota_bytes)
+    if remaining_bytes <= 0:
+        raise quota_exc
+
     display_name = secure_filename(upload.filename)[:255] or "capture"
     capture_id = uuid.uuid4()
-    stored = capture_storage.save_upload(upload.stream, user.id, capture_id)
+    try:
+        stored = capture_storage.save_upload(
+            upload.stream,
+            user.id,
+            capture_id,
+            max_total_bytes=remaining_bytes,
+            quota_exceeded_message=str(quota_exc),
+        )
+    except UploadRejected as exc:
+        if exc.reason == "storage_quota_exceeded":
+            raise quota_exc from exc
+        raise
 
     record = CaptureRecord(
         id=capture_id,
@@ -49,8 +122,16 @@ def create_capture(user: User, upload: FileStorage | None, analyze: bool = True)
         storage_path=stored.storage_path,
         status=CaptureStatus.UPLOADED,
     )
-    db.session.add(record)
     try:
+        # Lock the owner row on PostgreSQL before adding the record so autoflush cannot
+        # double-count the pending capture and concurrent uploads cannot both exceed quota.
+        db.session.execute(db.select(User.id).where(User.id == user.id).with_for_update()).one()
+        latest_used = resource_service.get_storage_used_bytes(user.id)
+        if latest_used + stored.size_bytes > limits.storage_quota_bytes:
+            raise _storage_quota_error(
+                limits.plan.value, latest_used, limits.storage_quota_bytes
+            )
+        db.session.add(record)
         db.session.commit()
     except Exception:
         db.session.rollback()
@@ -62,6 +143,10 @@ def create_capture(user: User, upload: FileStorage | None, analyze: bool = True)
             queue_analysis(record)
         except QueueUnavailable:
             pass  # recorded on the capture as FAILED with a reason; user can retry
+        except ConcurrencyLimitExceeded as exc:
+            # Keep the uploaded file saved in UPLOADED state so the user can analyze it later.
+            exc.record = record
+            raise
     return record
 
 
@@ -81,6 +166,38 @@ def get_owned_capture(user: User, capture_id: uuid.UUID) -> CaptureRecord | None
 
 def queue_analysis(record: CaptureRecord) -> None:
     from app.workers.tasks import analyze_capture
+
+    # Lock the owner row on PostgreSQL so concurrent queue requests for the same user
+    # cannot both pass the active-analysis count check.
+    owner = db.session.execute(
+        db.select(User).where(User.id == record.owner_id).with_for_update()
+    ).scalar_one()
+    limits = get_plan_limits(owner.plan)
+
+    current_status = db.session.execute(
+        db.select(CaptureRecord.status).where(CaptureRecord.id == record.id)
+    ).scalar_one()
+    if current_status not in _QUEUEABLE:
+        db.session.rollback()
+        db.session.refresh(record)
+        raise AnalysisConflict(
+            f"Capture is {record.status.value}; analysis can only be started "
+            "for uploaded or failed captures."
+        )
+
+    active = resource_service.get_active_analysis_count(owner.id)
+    if active >= limits.max_concurrent_analyses:
+        db.session.rollback()
+        noun = "analysis" if limits.max_concurrent_analyses == 1 else "analyses"
+        raise ConcurrencyLimitExceeded(
+            f"Your {limits.plan.value.title()} plan allows {limits.max_concurrent_analyses} "
+            f"concurrent {noun}, and {active} {'is' if active == 1 else 'are'} already queued or "
+            "processing. Wait for an active job to finish before queueing another.",
+            plan=limits.plan.value,
+            active_analyses=active,
+            max_concurrent_analyses=limits.max_concurrent_analyses,
+            record=record,
+        )
 
     task_id = str(uuid.uuid4())
     # Atomic claim so two concurrent requests cannot both queue the same capture.
@@ -108,6 +225,7 @@ def queue_analysis(record: CaptureRecord) -> None:
         analyze_capture.apply_async(
             args=[str(record.id)],
             task_id=task_id,
+            priority=limits.celery_priority,
             retry=True,
             retry_policy={"max_retries": 2, "interval_start": 0, "interval_step": 0.3},
         )

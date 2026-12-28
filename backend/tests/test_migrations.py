@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import sqlalchemy as sa
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from flask_migrate import upgrade
+from flask_migrate import downgrade, upgrade
 
 from app import create_app
 from app.config import TestingConfig
@@ -69,8 +69,58 @@ def test_upgrade_from_verification_revision_preserves_existing_users(tmp_path):
 
         with db.engine.connect() as conn:
             row = conn.execute(
-                sa.text("SELECT email, password_hash FROM users WHERE id = :id"),
+                sa.text("SELECT email, password_hash, plan FROM users WHERE id = :id"),
                 {"id": uid},
             ).mappings().one()
             assert row["email"] == "existing@rvce.edu.in"
             assert row["password_hash"] == "scrypt:32768:8:1$salt$hash"
+            assert row["plan"] == "free"
+
+
+def test_user_plan_migration_backfills_free_and_downgrades_cleanly(tmp_path):
+    """Upgrading from d4f8b2e6a1c3 sets existing users to 'free' and downgrade removes plan."""
+
+    class Cfg(TestingConfig):
+        SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'plan_migration.db'}"
+        UPLOAD_FOLDER = str(tmp_path / "uploads")
+
+    app = create_app(Cfg)
+    with app.app_context():
+        upgrade(revision="d4f8b2e6a1c3")
+
+        uid = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        with db.engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO users (id, email, password_hash, created_at) "
+                    "VALUES (:id, :email, :pw, :ca)"
+                ),
+                {
+                    "id": uid,
+                    "email": "legacy@example.com",
+                    "pw": "scrypt:32768:8:1$salt$hash",
+                    "ca": now,
+                },
+            )
+
+        upgrade()
+        inspector = sa.inspect(db.engine)
+        assert "plan" in {c["name"] for c in inspector.get_columns("users")}
+        with db.engine.connect() as conn:
+            row = conn.execute(
+                sa.text("SELECT email, plan FROM users WHERE id = :id"),
+                {"id": uid},
+            ).mappings().one()
+            assert row["email"] == "legacy@example.com"
+            assert row["plan"] == "free"
+
+        downgrade(revision="d4f8b2e6a1c3")
+        inspector = sa.inspect(db.engine)
+        assert "plan" not in {c["name"] for c in inspector.get_columns("users")}
+        with db.engine.connect() as conn:
+            row = conn.execute(
+                sa.text("SELECT email FROM users WHERE id = :id"),
+                {"id": uid},
+            ).mappings().one()
+            assert row["email"] == "legacy@example.com"

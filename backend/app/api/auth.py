@@ -12,6 +12,7 @@ from app.services.auth_service import (
 )
 from app.services.email_validation import normalize_email, validate_email
 from app.services.rate_limiter import rate_limiter
+from app.services.resource_service import get_user_resource_summary
 
 bp = Blueprint("api_auth", __name__)
 
@@ -169,4 +170,7 @@ def logout():
 @bp.get("/me")
 @login_required
 def me():
-    return jsonify({"user": current_user.to_dict()})
+    return jsonify({
+        "user": current_user.to_dict(),
+        "resources": get_user_resource_summary(current_user),
+    })

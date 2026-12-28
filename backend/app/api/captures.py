@@ -6,7 +6,12 @@ from flask_login import current_user, login_required
 from app.api import api_error
 from app.models.capture import CaptureStatus
 from app.services import capture_service
-from app.services.capture_service import AnalysisConflict, QueueUnavailable
+from app.services.capture_service import (
+    AnalysisConflict,
+    ConcurrencyLimitExceeded,
+    QueueUnavailable,
+    StorageQuotaExceeded,
+)
 from app.services.capture_storage import UploadRejected
 
 bp = Blueprint("api_captures", __name__)
@@ -31,8 +36,27 @@ def upload_capture():
         record = capture_service.create_capture(
             current_user, request.files.get("file"), analyze=analyze
         )
+    except StorageQuotaExceeded as exc:
+        return api_error(
+            exc.status_code,
+            str(exc),
+            reason=exc.reason,
+            plan=exc.plan,
+            storage_used_bytes=exc.storage_used_bytes,
+            storage_quota_bytes=exc.storage_quota_bytes,
+        )
     except UploadRejected as exc:
-        return api_error(exc.status_code, str(exc))
+        return api_error(exc.status_code, str(exc), reason=exc.reason)
+    except ConcurrencyLimitExceeded as exc:
+        extra = {
+            "reason": "concurrency_limit_exceeded",
+            "plan": exc.plan,
+            "active_analyses": exc.active_analyses,
+            "max_concurrent_analyses": exc.max_concurrent_analyses,
+        }
+        if exc.record is not None:
+            extra["capture"] = exc.record.to_dict()
+        return api_error(429, str(exc), **extra)
     return jsonify({"capture": record.to_dict()}), 201
 
 
@@ -107,6 +131,15 @@ def analyze(capture_id: UUID):
         capture_service.queue_analysis(record)
     except AnalysisConflict as exc:
         return api_error(409, str(exc))
+    except ConcurrencyLimitExceeded as exc:
+        return api_error(
+            429,
+            str(exc),
+            reason="concurrency_limit_exceeded",
+            plan=exc.plan,
+            active_analyses=exc.active_analyses,
+            max_concurrent_analyses=exc.max_concurrent_analyses,
+        )
     except QueueUnavailable:
         return api_error(503, record.error_message or "Job service unavailable.")
     return jsonify({"capture": record.to_dict()}), 202

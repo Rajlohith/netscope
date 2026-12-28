@@ -26,6 +26,8 @@ def create_app(config: str | type[Config] | None = None) -> Flask:
     except ValueError as exc:
         raise RuntimeError(f"Invalid NETSCOPE_ANOMALY_THRESHOLDS: {exc}") from exc
 
+    from app.plans import CELERY_PRIORITY_STEPS
+
     app.config["CELERY"] = {
         "broker_url": app.config["CELERY_BROKER_URL"],
         "result_backend": app.config["CELERY_RESULT_BACKEND"],
@@ -36,6 +38,8 @@ def create_app(config: str | type[Config] | None = None) -> Flask:
         "broker_transport_options": {
             "socket_connect_timeout": 2,
             "socket_timeout": 5,
+            "priority_steps": list(CELERY_PRIORITY_STEPS),
+            "queue_order_strategy": "priority",
         },
     }
 
@@ -52,9 +56,11 @@ def create_app(config: str | type[Config] | None = None) -> Flask:
     from app import orm  # noqa: F401  (registers tables with SQLAlchemy metadata)
     from app.workers import tasks  # noqa: F401  (registers Celery tasks)
     from app.api import register_api
+    from app.cli import register_cli
     from app.web import register_web
 
     register_api(app)
+    register_cli(app)
     register_web(app)
 
     @app.after_request

@@ -22,9 +22,10 @@ _CHUNK = 1024 * 1024
 class UploadRejected(Exception):
     """The uploaded file was refused; the message is safe to show to the user."""
 
-    def __init__(self, message: str, status_code: int = 400):
+    def __init__(self, message: str, status_code: int = 400, *, reason: str | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -60,8 +61,19 @@ def has_allowed_extension(filename: str) -> bool:
     return filename.lower().endswith(tuple(allowed))
 
 
-def save_upload(stream, owner_id: uuid.UUID, capture_id: uuid.UUID) -> StoredCapture:
-    """Stream an upload to disk, validate it by content, and move it into place."""
+def save_upload(
+    stream,
+    owner_id: uuid.UUID,
+    capture_id: uuid.UUID,
+    *,
+    max_total_bytes: int | None = None,
+    quota_exceeded_message: str | None = None,
+) -> StoredCapture:
+    """Stream an upload to disk, validate it by content, and move it into place.
+
+    If *max_total_bytes* is provided (the user's remaining storage quota), uploads
+    exceeding it are rejected while streaming without leaving temp files behind.
+    """
     max_bytes = current_app.config["MAX_UPLOAD_BYTES"]
     owner_dir = upload_root() / str(owner_id)
     owner_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -77,6 +89,12 @@ def save_upload(stream, owner_id: uuid.UUID, capture_id: uuid.UUID) -> StoredCap
                     raise UploadRejected(
                         f"File exceeds the {max_bytes // (1024 * 1024)} MB upload limit.",
                         413,
+                    )
+                if max_total_bytes is not None and size > max_total_bytes:
+                    raise UploadRejected(
+                        quota_exceeded_message or "Upload would exceed your account storage quota.",
+                        413,
+                        reason="storage_quota_exceeded",
                     )
                 digest.update(chunk)
                 out.write(chunk)
