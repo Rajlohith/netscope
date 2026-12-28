@@ -1,0 +1,317 @@
+---
+- name: Check inventory
+  ansible.builtin.import_playbook: require_local_inventory.yml
+
+- name: Collect read-only NetScope diagnostics
+  hosts: local
+  gather_facts: false
+
+  vars:
+    k8s_namespace: "netscope"
+    log_tail_lines: 100
+
+  tasks:
+    - name: Check the Kubernetes context
+      ansible.builtin.include_tasks: tasks/check_context.yml
+
+    - name: Check Kubernetes Pod status
+      ansible.builtin.command:
+        argv: [kubectl, get, pods, -n, "{{ k8s_namespace }}", -o, wide]
+      register: diag_pods
+      changed_when: false
+      failed_when: false
+
+    - name: Check workload health (web, PostgreSQL, Valkey, shared worker)
+      ansible.builtin.command:
+        argv: [kubectl, get, "deployments,statefulsets", -n, "{{ k8s_namespace }}"]
+      register: diag_workloads
+      changed_when: false
+      failed_when: false
+
+    - name: Check /api/v1/health via Kubernetes service proxy
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - --raw
+          - "/api/v1/namespaces/{{ k8s_namespace }}/services/netscope-web:8000/proxy/api/v1/health"
+      register: diag_health
+      changed_when: false
+      failed_when: false
+
+    - name: Check RBAC resource names
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - "serviceaccount/netscope-web"
+          - "role/netscope-worker-manager"
+          - "rolebinding/netscope-worker-manager"
+          - -n
+          - "{{ k8s_namespace }}"
+      register: diag_rbac
+      changed_when: false
+      failed_when: false
+
+    - name: Check migration Job status
+      ansible.builtin.command:
+        argv: [kubectl, get, jobs, -n, "{{ k8s_namespace }}"]
+      register: diag_jobs
+      changed_when: false
+      failed_when: false
+
+    - name: Check HPA status
+      ansible.builtin.command:
+        argv: [kubectl, get, hpa, -n, "{{ k8s_namespace }}"]
+      register: diag_hpa
+      changed_when: false
+      failed_when: false
+
+    - name: Check persistent volume claim status
+      ansible.builtin.command:
+        argv: [kubectl, get, pvc, -n, "{{ k8s_namespace }}"]
+      register: diag_pvc
+      changed_when: false
+      failed_when: false
+
+    - name: Check pod resource metrics
+      ansible.builtin.command:
+        argv: [kubectl, top, pods, -n, "{{ k8s_namespace }}"]
+      register: diag_metrics
+      changed_when: false
+      failed_when: false
+
+    - name: Check recent warning events
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - events
+          - -n
+          - "{{ k8s_namespace }}"
+          - --field-selector
+          - "type=Warning"
+          - --sort-by=.lastTimestamp
+      register: diag_events
+      changed_when: false
+      failed_when: false
+
+    - name: Collect recent web logs
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - logs
+          - "deployment/netscope-web"
+          - -n
+          - "{{ k8s_namespace }}"
+          - -c
+          - web
+          - "--tail={{ log_tail_lines }}"
+      register: diag_web_logs
+      changed_when: false
+      failed_when: false
+
+    - name: Collect recent shared worker logs
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - logs
+          - "deployment/netscope-worker"
+          - -n
+          - "{{ k8s_namespace }}"
+          - -c
+          - worker
+          - "--tail={{ log_tail_lines }}"
+      register: diag_worker_logs
+      changed_when: false
+      failed_when: false
+
+    - name: Filter and redact error lines from logs
+      ansible.builtin.set_fact:
+        web_errors: >-
+          {% set out = [] -%}
+          {% for line in (diag_web_logs.stdout | default('', true)).splitlines() -%}
+          {% if line is search('(?i)(error|exception|traceback|critical|failed)') -%}
+          {% set clean = line
+               | regex_replace('[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}', '<redacted-email>')
+               | regex_replace('(?i)(bearer\\s+)[A-Za-z0-9._\\-]+', '\\1<redacted>')
+               | regex_replace('(?i)((password|secret|token|key)\\s*[=:]\\s*)[^\\s,;]+', '\\1<redacted>') -%}
+          {% set _ = out.append(clean) -%}
+          {% endif -%}
+          {% endfor -%}
+          {{ out[-20:] }}
+        worker_errors: >-
+          {% set out = [] -%}
+          {% for line in (diag_worker_logs.stdout | default('', true)).splitlines() -%}
+          {% if line is search('(?i)(error|exception|traceback|critical|failed)') -%}
+          {% set clean = line
+               | regex_replace('[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}', '<redacted-email>')
+               | regex_replace('(?i)(bearer\\s+)[A-Za-z0-9._\\-]+', '\\1<redacted>')
+               | regex_replace('(?i)((password|secret|token|key)\\s*[=:]\\s*)[^\\s,;]+', '\\1<redacted>') -%}
+          {% set _ = out.append(clean) -%}
+          {% endif -%}
+          {% endfor -%}
+          {{ out[-20:] }}
+
+    - name: List live managed worker Pods
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - pods
+          - -n
+          - "{{ k8s_namespace }}"
+          - -l
+          - "netscope.io/managed-by=worker-manager"
+          - -L
+          - "netscope.io/plan"
+          - -o
+          - json
+      register: diag_user_worker_pods_raw
+      changed_when: false
+      failed_when: false
+
+    - name: List netscope-web Pods for read-only worker record query
+      ansible.builtin.command:
+        argv: [kubectl, get, pods, -n, "{{ k8s_namespace }}", -l, "app=netscope-web", -o, json]
+      register: diag_web_pods_raw
+      changed_when: false
+      failed_when: false
+
+    - name: Pick a Ready netscope-web Pod
+      ansible.builtin.set_fact:
+        diag_target_web_pod: >-
+          {% set found = [] -%}
+          {% if diag_web_pods_raw.rc == 0 and (diag_web_pods_raw.stdout | length > 0) -%}
+          {% for pod in ((diag_web_pods_raw.stdout | from_json).get('items', []) | sort(attribute='metadata.name')) -%}
+          {% set meta = pod.get('metadata', {}) -%}
+          {% set status = pod.get('status', {}) -%}
+          {% set is_terminating = meta.get('deletionTimestamp') is not none and (meta.get('deletionTimestamp') | string | length > 0) -%}
+          {% set is_running = status.get('phase') == 'Running' -%}
+          {% set ready_cond = status.get('conditions', [])
+               | selectattr('type', 'equalto', 'Ready')
+               | selectattr('status', 'equalto', 'True') | list -%}
+          {% set cstatuses = status.get('containerStatuses', []) -%}
+          {% set all_containers_ready = (cstatuses | length > 0)
+               and ((cstatuses | rejectattr('ready', 'equalto', true) | list | length) == 0) -%}
+          {% if (not is_terminating) and is_running and (ready_cond | length > 0) and all_containers_ready -%}
+          {% set _ = found.append(meta.get('name', '')) -%}
+          {% endif -%}
+          {% endfor -%}
+          {% endif -%}
+          {{ found | first | default('') }}
+
+    # Read-only query emitting aggregate counts and non-sensitive operational fields only
+    # (no emails, password hashes, filenames, tokens, or secrets).
+    - name: Read worker records and reconciliation drift (non-sensitive)
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -n
+          - "{{ k8s_namespace }}"
+          - "{{ diag_target_web_pod | trim }}"
+          - -c
+          - web
+          - --
+          - python
+          - -c
+          - |
+            import json
+            from app import create_app
+            from app.extensions import db
+            from app.orm import User, UserWorker
+            from app.services import resource_service
+            app = create_app()
+            with app.app_context():
+                rows = db.session.execute(db.select(UserWorker)).scalars().all()
+                by_status = {}
+                by_plan = {}
+                drift = 0
+                workers = []
+                for r in rows:
+                    u = db.session.get(User, r.user_id)
+                    st = r.status.value
+                    pl = r.plan.value if r.plan else "none"
+                    desired = u.plan.value if u else "orphan"
+                    by_status[st] = by_status.get(st, 0) + 1
+                    by_plan[pl] = by_plan.get(pl, 0) + 1
+                    if pl != desired:
+                        drift += 1
+                    active = resource_service.get_active_analysis_count(r.user_id) if u else 0
+                    workers.append({
+                        "pod_name": r.pod_name,
+                        "plan": pl,
+                        "desired_plan": desired,
+                        "status": st,
+                        "cpu": f"{r.cpu_request or '-'}/{r.cpu_limit or '-'}",
+                        "memory": f"{r.memory_request or '-'}/{r.memory_limit or '-'}",
+                        "concurrency": r.concurrency,
+                        "active_analyses": active,
+                        "last_activity_at": r.last_activity_at.isoformat() if r.last_activity_at else None,
+                        "has_error": bool(r.last_error),
+                    })
+                print(json.dumps({
+                    "total_records": len(rows),
+                    "by_status": by_status,
+                    "by_plan": by_plan,
+                    "plan_drift_count": drift,
+                    "workers": workers,
+                }))
+      register: diag_worker_records_raw
+      changed_when: false
+      failed_when: false
+      when: diag_target_web_pod | trim | length > 0
+
+    - name: Summarize live managed worker Pods
+      ansible.builtin.set_fact:
+        live_worker_pod_count: >-
+          {{ ((diag_user_worker_pods_raw.stdout | from_json).get('items', []) | length)
+             if (diag_user_worker_pods_raw.rc == 0 and (diag_user_worker_pods_raw.stdout | length > 0))
+             else 0 }}
+        live_worker_pod_summary: >-
+          {% set items = [] -%}
+          {% if diag_user_worker_pods_raw.rc == 0 and (diag_user_worker_pods_raw.stdout | length > 0) -%}
+          {% for pod in (diag_user_worker_pods_raw.stdout | from_json).get('items', []) -%}
+          {% set _ = items.append(
+               pod.metadata.name
+               ~ ' | plan=' ~ (pod.get('metadata', {}).get('labels', {}).get('netscope.io/plan', 'unknown'))
+               ~ ' | phase=' ~ (pod.get('status', {}).get('phase', 'Unknown'))
+             ) -%}
+          {% endfor -%}
+          {% endif -%}
+          {{ items }}
+
+    - name: Display diagnostics report
+      ansible.builtin.debug:
+        msg:
+          - "=== Pods ==="
+          - "{{ diag_pods.stdout if diag_pods.rc == 0 else diag_pods.stderr }}"
+          - "=== Workloads (web, PostgreSQL, Valkey, shared worker) ==="
+          - "{{ diag_workloads.stdout if diag_workloads.rc == 0 else diag_workloads.stderr }}"
+          - "=== Health (/api/v1/health) ==="
+          - "{{ diag_health.stdout if diag_health.rc == 0 else diag_health.stderr }}"
+          - "=== RBAC & Migrations ==="
+          - "{{ diag_rbac.stdout if diag_rbac.rc == 0 else diag_rbac.stderr }}"
+          - "{{ diag_jobs.stdout if diag_jobs.rc == 0 else diag_jobs.stderr }}"
+          - "=== HPA ==="
+          - "{{ diag_hpa.stdout if diag_hpa.rc == 0 else diag_hpa.stderr }}"
+          - "=== Persistent Volume Claims ==="
+          - "{{ diag_pvc.stdout if diag_pvc.rc == 0 else diag_pvc.stderr }}"
+          - "=== Pod Resource Metrics ==="
+          - "{{ diag_metrics.stdout if diag_metrics.rc == 0 else diag_metrics.stderr }}"
+          - "=== Recent Warning Events ==="
+          - "{{ diag_events.stdout if (diag_events.rc == 0 and diag_events.stdout | trim | length > 0) else 'No Warning events found.' }}"
+          - "=== Recent Web Errors (last {{ log_tail_lines }} lines, redacted) ==="
+          - "{{ web_errors if (web_errors | length > 0) else 'None' }}"
+          - "=== Recent Shared Worker Errors (last {{ log_tail_lines }} lines, redacted) ==="
+          - "{{ worker_errors if (worker_errors | length > 0) else 'None' }}"
+          - "=== Live Managed Worker Pods ({{ live_worker_pod_count }}) ==="
+          - "{{ live_worker_pod_summary if (live_worker_pod_summary | length > 0) else 'None' }}"
+          - "=== Worker DB Records & Reconciliation Status ==="
+          - >-
+            {{ (diag_worker_records_raw.stdout | from_json)
+               if (diag_target_web_pod | trim | length > 0 and diag_worker_records_raw.rc == 0 and (diag_worker_records_raw.stdout | default('', true) | length > 0))
+               else ('Unavailable (no Ready netscope-web Pod).'
+                     if (diag_target_web_pod | trim | length == 0)
+                     else ('Unavailable: ' ~ (diag_worker_records_raw.stderr | default('', true) | trim))) }}

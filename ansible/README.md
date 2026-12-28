@@ -27,10 +27,13 @@ The playbooks reuse the manifests in [`../k8s/`](../k8s/); they do not duplicate
 | Automated by Ansible | Not automated (do it beforehand) |
 |---|---|
 | Checking Minikube, `kubectl`, the Kubernetes context, the namespace, the Secret and the persistent claims | Starting Minikube |
-| Applying the namespace, ConfigMap, storage, PostgreSQL, Valkey, web, worker and HPA manifests | Building the `netscope:local` image and loading it into Minikube (`minikube image load netscope:local`) |
-| Waiting for PostgreSQL, Valkey, the migration Job, the web Deployment and the worker Deployment | Creating the `netscope-secrets` Secret (the playbooks only check that it exists; they never read or print its values) |
-| Running the database migration Job once, and re-running it on request | Installing Metrics Server (needed by the HPA and by `verify.yml`) |
-| Reporting workloads, storage, migration, HPA and resource metrics | Running load tests (see the Locust section of the Kubernetes README) |
+| Optionally building `netscope:local` (`-e build_image=true`) and loading it into Minikube (`-e load_image=true`) with automatic rollout only when the image ID changes | Creating the `netscope-secrets` Secret (the playbooks only check that it exists; they never read or print its values) |
+| Applying the namespace, ConfigMap, namespaced RBAC (`k8s/rbac.yaml`), storage, PostgreSQL, Valkey, web, worker and HPA manifests | Installing Metrics Server (needed by the HPA and by `verify.yml`) |
+| Waiting for PostgreSQL, Valkey, the migration Job, the web Deployment and the worker Deployment | Running load tests (see the Locust section of the Kubernetes README) |
+| Running the database migration Job automatically on new/changed Alembic revisions, failed Jobs, image updates, or `rerun_migrations=true` (and printing logs on failure) | |
+| Verifying workload readiness, migration completion, RBAC scope, `/api/v1/health`, and pod resource metrics | |
+| Per-user worker reconciliation and safe idle cleanup (`workers.yml`, delegating to existing Flask CLI commands) | |
+| Read-only cluster, health, error, and worker-reconciliation diagnostics (`diagnostics.yml`) | |
 
 ## Directory structure
 
@@ -43,7 +46,9 @@ ansible/
     ├── prerequisites.yml
     ├── deploy.yml
     ├── verify.yml
-    ├── require_local_inventory.yml   # imported by all three
+    ├── workers.yml
+    ├── diagnostics.yml
+    ├── require_local_inventory.yml   # imported by all playbooks
     └── tasks/
         ├── apply.yml                 # diff, then apply only if different
         └── check_context.yml         # requires the minikube context
@@ -106,30 +111,56 @@ Missing persistent claims (normal before the first deployment) and unavailable m
 
 ### deploy.yml
 
-Checks the Kubernetes context and the Secret, then applies the manifests from `../k8s/` in dependency order. For each manifest except the migration Job it runs `kubectl diff` first and applies only when there is a difference.
+Checks the Kubernetes context and the Secret, optionally builds/loads `netscope:local`, then applies the manifests from `../k8s/` in dependency order. For each manifest except the migration Job it runs `kubectl diff` first and applies only when there is a difference.
 
 | Stage | Behaviour |
 |---|---|
-| Foundation and data services | Namespace, ConfigMap, uploads claim, PostgreSQL, Valkey; wait for PostgreSQL and Valkey. |
-| Migration | Missing Job: apply it. Succeeded: skip. Running: wait for it. Failed, or `rerun_migrations=true`: delete and apply again. |
-| Application | Web and worker. The live replica count (when above 1) and a `NodePort` Service type are kept, so a redeploy does not undo HPA scaling or `demo.sh`. `web.yaml` itself is not modified. |
+| Optional image build & load | With `build_image=true`, builds `netscope:local` from the repo root. With `load_image=true`, compares the local Docker image ID against the `netscope.io/image-id` annotation on `netscope-web` and `netscope-worker`, runs `minikube image load --overwrite=true` only when it differs, and updates that annotation so Kubernetes rolls out the Deployments automatically (unchanged images never trigger restarts). |
+| Foundation, RBAC and data services | Namespace, ConfigMap, namespaced RBAC (`k8s/rbac.yaml` — `ServiceAccount netscope-web`, `Role`/`RoleBinding netscope-worker-manager` scoped to `pods` and `pods/status`), uploads claim, PostgreSQL, Valkey; wait for PostgreSQL and Valkey. |
+| Migration | Fingerprints `backend/migrations/versions/*.py` into a `netscope.io/migrations-hash` annotation. Missing Job: apply. Actively running: wait without deleting. Succeeded with matching hash and unchanged image: skip. Failed, hash changed, image loaded, or `rerun_migrations=true`: delete and recreate, polling until `Complete` or `Failed` (printing Job logs and describe output on failure and stopping before web/worker rollouts). |
+| Application | Web and worker. The live web replica count (when above 1), a `NodePort` Service type, and existing `netscope.io/image-id` annotations are preserved, so a redeploy does not undo HPA scaling, `demo.sh`, or trigger unnecessary restarts. Manifest files on disk are not modified. |
 | Autoscaling and readiness | Apply the HPA (CPU 50%, 1 to 5 replicas); wait for web and worker. |
 
-The only variable is `rerun_migrations` (default `false`). No PersistentVolumeClaim or database storage is ever deleted.
+Variables (all optional):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `build_image` | `false` | Build `netscope:local` with `docker build` before deploying. |
+| `load_image` | `false` | Load `netscope:local` into Minikube when its image ID differs from the deployed `netscope.io/image-id` annotation, triggering rollouts and migrations. |
+| `image_name` | `netscope:local` | Image tag to build/load. |
+| `docker_build_network` | `host` | Docker network mode passed via `--network=` when `build_image=true` (avoids DNS resolution failures during builds on Fedora). |
+| `rerun_migrations` | `false` | Force deleting and re-running `job/netscope-migration` even when the migration hash matches. |
+| `require_nodeport` | `true` | Assert `service/netscope-web` is type `NodePort` with an assigned port, verify `availableReplicas >= 1`, print `http://MINIKUBE_IP:NODEPORT`, and run a read-only `/api/v1/health` reachability check. Pass `-e require_nodeport=false` only for ClusterIP-only environments such as CI. |
+
+No PersistentVolumeClaim or database storage is ever deleted. Existing per-user worker Pods are not force-deleted during `deploy.yml` so active jobs are protected; newly created user worker Pods use the updated `netscope:local` image.
 
 ### verify.yml
 
-A read-only report. It runs five `kubectl` queries and prints the output together:
+Read-only verification playbook. It prints workloads, PVCs, migration Jobs, HPA, `/api/v1/health`, and `kubectl top pods`, and **asserts** all of the following:
 
-| Query | Shows |
+| Check | Assertion |
 |---|---|
-| `kubectl get deployments,statefulsets,pods,services -n netscope` | Workload readiness and Services |
-| `kubectl get pvc -n netscope` | Persistent claims and their status |
-| `kubectl get jobs -n netscope` | Migration Job completion |
-| `kubectl get hpa -n netscope` | Autoscaler targets and replica counts |
-| `kubectl top pods -n netscope` | Pod CPU and memory (requires Metrics Server) |
+| `deployment/netscope-web` | `readyReplicas >= 1`, `readyReplicas == spec.replicas`, `availableReplicas >= 1` |
+| `statefulset/postgres` | `readyReplicas >= 1`, `readyReplicas == spec.replicas` |
+| `deployment/valkey` | `readyReplicas >= 1`, `readyReplicas == spec.replicas` |
+| `deployment/netscope-worker` | `readyReplicas >= 1`, `readyReplicas == spec.replicas` |
+| `job/netscope-migration` | `succeeded >= 1`, condition `Complete=True`, no `Failed=True` |
+| Per-user worker RBAC | `ServiceAccount netscope-web`, `Role` + `RoleBinding netscope-worker-manager` scoped to `pods` and `pods/status` with no wildcard verbs |
+| `/api/v1/health` | Returns `{"status": "healthy"}` through the Kubernetes API service proxy (no port-forward) |
+| Pod resource metrics | `kubectl top pods -n netscope` succeeds |
 
-`verify.yml` checks the context, prints the report, and fails if pod metrics are unavailable. It does not assert that every workload is ready, so read the output.
+### workers.yml
+
+Invokes the existing Flask CLI commands inside a Ready `netscope-web` Pod (which holds the namespaced `netscope-worker-manager` ServiceAccount). Business logic stays in `backend/app/services/k8s_worker_manager.py`:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `reconcile_workers` | `true` | Runs `flask --app wsgi workers-reconcile` and reports reconciled, replaced, and unavailable counts. |
+| `cleanup_idle_workers` | `false` | Runs `flask --app wsgi workers-cleanup` (never deletes Pods with pending or processing analyses) and reports checked, removed, skipped-active, and error counts. |
+
+### diagnostics.yml
+
+Read-only operational report covering Pod status, workload health (`netscope-web`, `postgres`, `valkey`, `netscope-worker`), `/api/v1/health`, RBAC names, migration Job, HPA, PVCs, pod metrics, recent Warning events, redacted error lines from the last 100 web/worker log lines, live managed worker Pods, and non-sensitive `UserWorker` counts/drift (no secrets, emails, filenames, or tokens).
 
 ## Running the playbooks
 
@@ -173,24 +204,78 @@ Use a hex password: it is placed inside a database URL by the manifests. Never c
 
 ```bash
 ansible-playbook playbooks/prerequisites.yml   # check the environment and context
-ansible-playbook playbooks/deploy.yml          # apply the manifests
-ansible-playbook playbooks/verify.yml          # report the result
+ansible-playbook playbooks/deploy.yml          # apply the manifests (skips unchanged resources)
+ansible-playbook playbooks/verify.yml          # verify readiness, RBAC, migration, health, metrics
 ```
 
-All three playbooks require the `minikube` context. Loading a new image does not restart running pods; use `kubectl rollout restart deployment/netscope-web deployment/netscope-worker -n netscope`.
+To build and load an updated image (rolling out web/worker and running migrations only when the image ID actually changed):
+
+```bash
+ansible-playbook playbooks/deploy.yml -e build_image=true -e load_image=true
+```
+
+The Docker build defaults to `--network=host`. Override it if your environment requires another Docker network mode (for example `default` or `none`):
+
+```bash
+ansible-playbook playbooks/deploy.yml -e build_image=true -e load_image=true -e docker_build_network=default
+```
+
+To load an image you already built locally:
+
+```bash
+ansible-playbook playbooks/deploy.yml -e load_image=true
+```
+
+All three playbooks require the `minikube` context.
 
 ### Re-running migrations
 
-A completed migration Job is skipped on normal deployments. To delete and recreate it deliberately (for example after loading an image that contains new migrations):
+`deploy.yml` automatically re-runs `job/netscope-migration` when the Alembic revision files in `backend/migrations/versions/` change (tracked via the `netscope.io/migrations-hash` annotation), when a new image is loaded, or when a previous Job failed. To force a re-run manually:
 
 ```bash
 ansible-playbook playbooks/deploy.yml -e rerun_migrations=true
 ```
 
+### Accessing the Web UI (NodePort)
+
+`deploy.yml` preserves the existing `netscope-web` Service type and assigned NodePort (it does not modify a `ClusterIP` Service automatically), verifies `availableReplicas >= 1`, retrieves `minikube ip` and the assigned `nodePort`, and prints the direct URL at the end of both normal and `build_image`/`load_image` deployments:
+
+```text
+Web UI URL: http://<MINIKUBE_IP>:<NODEPORT>
+```
+
+If `service/netscope-web` is still `ClusterIP` (for example on a brand-new cluster before `demo.sh` has run), patch it **once**:
+
+```bash
+kubectl patch svc netscope-web -n netscope -p '{"spec":{"type":"NodePort"}}'
+```
+
+**Driver / host-networking note:** On Linux with the standard rootful **Docker** driver (the documented Fedora setup), `http://<MINIKUBE_IP>:<NODEPORT>` is normally reachable directly from the host with no port-forwarding. On other drivers/setups (such as rootless Docker, Podman, or VM NAT without host routing), `minikube ip` may not be directly reachable from the host. `deploy.yml` performs a read-only `/api/v1/health` probe against the URL and reports honestly if it cannot be reached; when blocked, run `minikube service netscope-web -n netscope --url` or switch to a directly routable driver (`docker` rootful or `kvm2`).
+
+### Common operational commands
+
+From `ansible/`:
+
+```bash
+# Deployment
+ansible-playbook playbooks/prerequisites.yml
+ansible-playbook playbooks/deploy.yml -e build_image=true -e load_image=true
+
+# Verification
+ansible-playbook playbooks/verify.yml
+
+# Worker maintenance (reconcile only by default; cleanup is safe opt-in)
+ansible-playbook playbooks/workers.yml
+ansible-playbook playbooks/workers.yml -e cleanup_idle_workers=true
+
+# Read-only diagnostics
+ansible-playbook playbooks/diagnostics.yml
+```
+
 ### Optional syntax check
 
 ```bash
-ansible-playbook -i inventory.ini playbooks/prerequisites.yml playbooks/deploy.yml playbooks/verify.yml --syntax-check
+ansible-playbook -i inventory.ini playbooks/prerequisites.yml playbooks/deploy.yml playbooks/verify.yml playbooks/workers.yml playbooks/diagnostics.yml --syntax-check
 ```
 
 ## Test results

@@ -95,7 +95,7 @@ else
 fi
 
 # Metric names referenced by the dashboard must exist in this Prometheus.
-mapfile -t exprs < <(jq -r '.panels[].targets[].expr' "$DASHBOARD_JSON")
+mapfile -t exprs < <(jq -r '.panels[] | select(.targets) | .targets[].expr' "$DASHBOARD_JSON")
 mapfile -t metric_names < <(printf '%s\n' "${exprs[@]}" | grep -oE '\b(kube|container)_[a-z_]+' | sort -u)
 for m in "${metric_names[@]}"; do
   c="$(prom_query "count($m)" 2>/dev/null | jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo 0)"
@@ -131,13 +131,23 @@ while IFS=$'\t' read -r title expr; do
   else
     pass "query $i [$title] returned $n series"
   fi
-done < <(jq -r '.panels[] | .title as $t | .targets[] | [$t, .expr] | @tsv' "$DASHBOARD_JSON")
+done < <(jq -r '.panels[] | select(.targets) | .title as $t | .targets[] | [$t, .expr] | @tsv' "$DASHBOARD_JSON")
 
-# Every query must be scoped to the NetScope namespace, and the deployment (or the
-# HPA that targets it).
-unscoped="$(jq -r --arg ns "$APP_NAMESPACE" --arg dep "$APP_DEPLOYMENT" \
-  '.panels[].targets[] | select((.expr | contains("namespace=\"" + $ns + "\"") and contains($dep)) | not) | .expr' "$DASHBOARD_JSON")"
-[[ -z "$unscoped" ]] && pass "All queries filter on namespace=$APP_NAMESPACE and $APP_DEPLOYMENT" || flunk "Unscoped queries: $unscoped"
+# Every query must be scoped to the NetScope namespace, and the original
+# autoscaling panels (id <= 5) must stay scoped to the web deployment (or its HPA).
+unscoped="$(jq -r --arg ns "$APP_NAMESPACE" \
+  '.panels[] | select(.targets) | .targets[] | select((.expr | contains("namespace=\"" + $ns + "\"")) | not) | .expr' "$DASHBOARD_JSON")"
+[[ -z "$unscoped" ]] && pass "All queries filter on namespace=$APP_NAMESPACE" || flunk "Unscoped queries: $unscoped"
+
+unscoped_hpa="$(jq -r --arg ns "$APP_NAMESPACE" --arg dep "$APP_DEPLOYMENT" \
+  '.panels[] | select((.id <= 5) and .targets) | .targets[] | select((.expr | contains("namespace=\"" + $ns + "\"") and contains($dep)) | not) | .expr' "$DASHBOARD_JSON")"
+[[ -z "$unscoped_hpa" ]] && pass "All autoscaling panels (id 1-5) filter on namespace=$APP_NAMESPACE and $APP_DEPLOYMENT" || flunk "Unscoped autoscaling queries: $unscoped_hpa"
+
+# Per-user worker pod names contain user UUIDs; reject any target that exposes
+# raw pod labels on per-user worker UUID queries.
+uuid_leak="$(jq -r \
+  '.panels[] | select(.targets) | .title as $t | .targets[] | select((.expr | contains("0-9a-f")) and ((.legendFormat // "") | test("\\{\\{\\s*pod\\s*\\}\\}"))) | [$t, .legendFormat] | @tsv' "$DASHBOARD_JSON")"
+[[ -z "$uuid_leak" ]] && pass "No per-user worker queries expose raw pod/user-ID labels" || flunk "Potential user-ID label exposure: $uuid_leak"
 
 log "== Grafana =="
 svc="$(kubectl get svc -n "$MONITORING_NAMESPACE" -l "app.kubernetes.io/name=grafana,app.kubernetes.io/instance=$RELEASE_NAME" \

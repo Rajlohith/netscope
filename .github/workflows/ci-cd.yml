@@ -83,12 +83,20 @@ jobs:
           kubectl create secret generic netscope-secrets -n netscope \
             --from-literal=POSTGRES_PASSWORD="$(openssl rand -hex 24)" \
             --from-literal=NETSCOPE_SECRET_KEY="$(openssl rand -hex 48)"
+      - name: Ansible syntax check
+        working-directory: ansible
+        run: >-
+          ansible-playbook playbooks/prerequisites.yml playbooks/deploy.yml playbooks/verify.yml
+          playbooks/workers.yml playbooks/diagnostics.yml --syntax-check
       - name: Check prerequisites
         working-directory: ansible
         run: ansible-playbook playbooks/prerequisites.yml
       - name: Deploy
         working-directory: ansible
-        run: ansible-playbook playbooks/deploy.yml
+        run: ansible-playbook playbooks/deploy.yml -e require_nodeport=false
+      - name: Re-run deploy (idempotency check)
+        working-directory: ansible
+        run: ansible-playbook playbooks/deploy.yml -e require_nodeport=false
       - name: Wait for pod metrics
         run: timeout 180 sh -c 'until kubectl top pods -n netscope; do sleep 10; done'
       - name: Verify

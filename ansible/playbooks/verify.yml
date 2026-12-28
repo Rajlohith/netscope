@@ -54,6 +54,65 @@
       register: hpa_status
       changed_when: false
 
+    - name: Read web Deployment status
+      ansible.builtin.command:
+        argv: [kubectl, get, deployment, netscope-web, -n, netscope, -o, json]
+      register: web_deployment
+      changed_when: false
+
+    - name: Read PostgreSQL StatefulSet status
+      ansible.builtin.command:
+        argv: [kubectl, get, statefulset, postgres, -n, netscope, -o, json]
+      register: postgres_sts
+      changed_when: false
+
+    - name: Read Valkey Deployment status
+      ansible.builtin.command:
+        argv: [kubectl, get, deployment, valkey, -n, netscope, -o, json]
+      register: valkey_deployment
+      changed_when: false
+
+    - name: Read shared worker Deployment status
+      ansible.builtin.command:
+        argv: [kubectl, get, deployment, netscope-worker, -n, netscope, -o, json]
+      register: worker_deployment
+      changed_when: false
+
+    - name: Read migration Job status
+      ansible.builtin.command:
+        argv: [kubectl, get, job, netscope-migration, -n, netscope, -o, json]
+      register: migration_job
+      changed_when: false
+
+    - name: Check ServiceAccount netscope-web
+      ansible.builtin.command:
+        argv: [kubectl, get, serviceaccount, netscope-web, -n, netscope, -o, json]
+      register: web_sa
+      changed_when: false
+
+    - name: Check Role netscope-worker-manager
+      ansible.builtin.command:
+        argv: [kubectl, get, role, netscope-worker-manager, -n, netscope, -o, json]
+      register: worker_role
+      changed_when: false
+
+    - name: Check RoleBinding netscope-worker-manager
+      ansible.builtin.command:
+        argv: [kubectl, get, rolebinding, netscope-worker-manager, -n, netscope, -o, json]
+      register: worker_rolebinding
+      changed_when: false
+
+    - name: Query /api/v1/health via Kubernetes API service proxy
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - --raw
+          - /api/v1/namespaces/netscope/services/netscope-web:8000/proxy/api/v1/health
+      register: health_check
+      changed_when: false
+      failed_when: false
+
     - name: Verify pod resource metrics
       ansible.builtin.command:
         argv:
@@ -76,8 +135,118 @@
           - "{{ migration_status.stdout }}"
           - "Autoscaling:"
           - "{{ hpa_status.stdout }}"
+          - "Health endpoint:"
+          - "{{ health_check.stdout if health_check.rc == 0 else health_check.stderr }}"
           - "Resource metrics:"
           - "{{ pod_metrics.stdout if pod_metrics.rc == 0 else pod_metrics.stderr }}"
+
+    - name: Require web Deployment readiness
+      ansible.builtin.assert:
+        that:
+          - (web_obj.get('status', {}).get('readyReplicas', 0) | int) >= 1
+          - (web_obj.get('status', {}).get('readyReplicas', 0) | int) == (web_obj.get('spec', {}).get('replicas', 1) | int)
+          - (web_obj.get('status', {}).get('availableReplicas', 0) | int) >= 1
+        fail_msg: >-
+          Deployment 'netscope-web' is not fully ready
+          (ready={{ web_obj.get('status', {}).get('readyReplicas', 0) }},
+           available={{ web_obj.get('status', {}).get('availableReplicas', 0) }},
+           desired={{ web_obj.get('spec', {}).get('replicas', 1) }}).
+        quiet: true
+      vars:
+        web_obj: "{{ web_deployment.stdout | from_json }}"
+
+    - name: Require PostgreSQL StatefulSet readiness
+      ansible.builtin.assert:
+        that:
+          - (pg_obj.get('status', {}).get('readyReplicas', 0) | int) >= 1
+          - (pg_obj.get('status', {}).get('readyReplicas', 0) | int) == (pg_obj.get('spec', {}).get('replicas', 1) | int)
+        fail_msg: >-
+          StatefulSet 'postgres' is not ready
+          (ready={{ pg_obj.get('status', {}).get('readyReplicas', 0) }},
+           desired={{ pg_obj.get('spec', {}).get('replicas', 1) }}).
+        quiet: true
+      vars:
+        pg_obj: "{{ postgres_sts.stdout | from_json }}"
+
+    - name: Require Valkey Deployment readiness
+      ansible.builtin.assert:
+        that:
+          - (vk_obj.get('status', {}).get('readyReplicas', 0) | int) >= 1
+          - (vk_obj.get('status', {}).get('readyReplicas', 0) | int) == (vk_obj.get('spec', {}).get('replicas', 1) | int)
+        fail_msg: >-
+          Deployment 'valkey' is not ready
+          (ready={{ vk_obj.get('status', {}).get('readyReplicas', 0) }},
+           desired={{ vk_obj.get('spec', {}).get('replicas', 1) }}).
+        quiet: true
+      vars:
+        vk_obj: "{{ valkey_deployment.stdout | from_json }}"
+
+    - name: Require shared worker Deployment readiness
+      ansible.builtin.assert:
+        that:
+          - (wk_obj.get('status', {}).get('readyReplicas', 0) | int) >= 1
+          - (wk_obj.get('status', {}).get('readyReplicas', 0) | int) == (wk_obj.get('spec', {}).get('replicas', 1) | int)
+        fail_msg: >-
+          Deployment 'netscope-worker' is not ready
+          (ready={{ wk_obj.get('status', {}).get('readyReplicas', 0) }},
+           desired={{ wk_obj.get('spec', {}).get('replicas', 1) }}).
+        quiet: true
+      vars:
+        wk_obj: "{{ worker_deployment.stdout | from_json }}"
+
+    - name: Require migration Job completion
+      ansible.builtin.assert:
+        that:
+          - (mig_obj.get('status', {}).get('succeeded', 0) | int) >= 1
+          - >-
+            (mig_obj.get('status', {}).get('conditions', [])
+             | selectattr('type', 'equalto', 'Complete')
+             | selectattr('status', 'equalto', 'True') | list | length) > 0
+          - >-
+            (mig_obj.get('status', {}).get('conditions', [])
+             | selectattr('type', 'equalto', 'Failed')
+             | selectattr('status', 'equalto', 'True') | list | length) == 0
+        fail_msg: "Migration Job 'netscope-migration' has not completed successfully."
+        quiet: true
+      vars:
+        mig_obj: "{{ migration_job.stdout | from_json }}"
+
+    - name: Require namespaced per-user worker RBAC resources
+      ansible.builtin.assert:
+        that:
+          - sa_obj.get('metadata', {}).get('name') == 'netscope-web'
+          - role_obj.get('metadata', {}).get('name') == 'netscope-worker-manager'
+          - role_resources | sort == ['pods', 'pods/status']
+          - rb_obj.get('roleRef', {}).get('kind') == 'Role'
+          - rb_obj.get('roleRef', {}).get('name') == 'netscope-worker-manager'
+          - >-
+            (rb_obj.get('subjects', [])
+             | selectattr('kind', 'equalto', 'ServiceAccount')
+             | selectattr('name', 'equalto', 'netscope-web')
+             | selectattr('namespace', 'equalto', 'netscope') | list | length) > 0
+          - >-
+            (role_obj.get('rules', [])
+             | map(attribute='verbs') | flatten | select('equalto', '*') | list | length) == 0
+        fail_msg: >-
+          Required namespaced RBAC resources (ServiceAccount 'netscope-web',
+          Role/RoleBinding 'netscope-worker-manager' scoped to pods and pods/status)
+          are missing or misconfigured. Run ansible-playbook playbooks/deploy.yml.
+        quiet: true
+      vars:
+        sa_obj: "{{ web_sa.stdout | from_json }}"
+        role_obj: "{{ worker_role.stdout | from_json }}"
+        rb_obj: "{{ worker_rolebinding.stdout | from_json }}"
+        role_resources: "{{ role_obj.get('rules', []) | map(attribute='resources') | flatten | unique | list }}"
+
+    - name: Require /api/v1/health to report healthy
+      ansible.builtin.assert:
+        that:
+          - health_check.rc == 0
+          - (health_check.stdout | from_json).get('status') == 'healthy'
+        fail_msg: >-
+          Health check /api/v1/health failed via Kubernetes service proxy:
+          {{ health_check.stdout | default('', true) }} {{ health_check.stderr | default('', true) }}
+        quiet: true
 
     - name: Require resource metrics
       ansible.builtin.assert:

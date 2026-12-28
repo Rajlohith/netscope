@@ -1,0 +1,192 @@
+---
+- name: Check inventory
+  ansible.builtin.import_playbook: require_local_inventory.yml
+
+- name: Maintain NetScope per-user worker Pods
+  hosts: local
+  gather_facts: false
+
+  vars:
+    k8s_namespace: "netscope"
+    reconcile_workers: true
+    cleanup_idle_workers: false
+
+  tasks:
+    - name: Check the Kubernetes context
+      ansible.builtin.include_tasks: tasks/check_context.yml
+
+    - name: Require at least one maintenance action
+      ansible.builtin.assert:
+        that:
+          - (reconcile_workers | bool) or (cleanup_idle_workers | bool)
+        fail_msg: >-
+          No worker action selected. Use -e reconcile_workers=true and/or
+          -e cleanup_idle_workers=true.
+        quiet: true
+
+    - name: List netscope-web Pods
+      ansible.builtin.command:
+        argv: [kubectl, get, pods, -n, "{{ k8s_namespace }}", -l, "app=netscope-web", -o, json]
+      register: web_pods_raw
+      changed_when: false
+
+    - name: Select a Ready netscope-web Pod
+      ansible.builtin.set_fact:
+        ready_web_pods: >-
+          {{ (web_pods_raw.stdout | from_json).get('items', [])
+             | rejectattr('metadata.deletionTimestamp', 'defined')
+             | selectattr('status.conditions', 'defined')
+             | list }}
+
+    - name: Filter to Ready netscope-web Pod names
+      ansible.builtin.set_fact:
+        target_web_pod: >-
+          {% set found = [] -%}
+          {% for pod in ready_web_pods -%}
+          {% set ready = pod.status.conditions
+               | selectattr('type', 'equalto', 'Ready')
+               | selectattr('status', 'equalto', 'True') | list -%}
+          {% if ready | length > 0 -%}
+          {% set _ = found.append(pod.metadata.name) -%}
+          {% endif -%}
+          {% endfor -%}
+          {{ found | first | default('') }}
+
+    - name: Require a Ready netscope-web Pod
+      ansible.builtin.assert:
+        that:
+          - target_web_pod | trim | length > 0
+        fail_msg: >-
+          No Ready netscope-web Pod found in namespace '{{ k8s_namespace }}'.
+          Worker CLI commands must run inside netscope-web because it holds
+          the namespaced worker-manager ServiceAccount.
+        quiet: true
+
+    - name: Reconcile worker records and Pods
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -n
+          - "{{ k8s_namespace }}"
+          - "{{ target_web_pod | trim }}"
+          - -c
+          - web
+          - --
+          - flask
+          - --app
+          - wsgi
+          - workers-reconcile
+      register: reconcile_result
+      when: reconcile_workers | bool
+      changed_when: >-
+        ((reconcile_result.stdout | regex_findall('replaced=([0-9]+)')
+          | first | default('0') | int) > 0)
+
+    # workers-cleanup delegates safety checks to k8s_worker_manager.cleanup_idle_workers(),
+    # which never deletes a Pod while its owner has pending or processing analyses.
+    - name: Clean up idle worker Pods safely
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -n
+          - "{{ k8s_namespace }}"
+          - "{{ target_web_pod | trim }}"
+          - -c
+          - web
+          - --
+          - flask
+          - --app
+          - wsgi
+          - workers-cleanup
+      register: cleanup_result
+      when: cleanup_idle_workers | bool
+      changed_when: >-
+        ((cleanup_result.stdout | regex_findall('deleted=([0-9]+)')
+          | first | default('0') | int) > 0)
+
+    - name: Parse worker maintenance counts
+      ansible.builtin.set_fact:
+        reconciled_count: >-
+          {{ (reconcile_result.stdout | default('', true)
+              | regex_findall('Reconciled ([0-9]+) worker')
+              | first | default('0') | int)
+             if (reconcile_workers | bool) else 0 }}
+        replaced_count: >-
+          {{ (reconcile_result.stdout | default('', true)
+              | regex_findall('replaced=([0-9]+)')
+              | first | default('0') | int)
+             if (reconcile_workers | bool) else 0 }}
+        unavailable_count: >-
+          {{ (reconcile_result.stdout | default('', true)
+              | regex_findall('unavailable=([0-9]+)')
+              | first | default('0') | int)
+             if (reconcile_workers | bool) else 0 }}
+        cleanup_checked: >-
+          {{ (cleanup_result.stdout | default('', true)
+              | regex_findall('Checked ([0-9]+) pod')
+              | first | default('0') | int)
+             if (cleanup_idle_workers | bool) else 0 }}
+        cleanup_deleted: >-
+          {{ (cleanup_result.stdout | default('', true)
+              | regex_findall('deleted=([0-9]+)')
+              | first | default('0') | int)
+             if (cleanup_idle_workers | bool) else 0 }}
+        cleanup_skipped_active: >-
+          {{ (cleanup_result.stdout | default('', true)
+              | regex_findall('skipped_active=([0-9]+)')
+              | first | default('0') | int)
+             if (cleanup_idle_workers | bool) else 0 }}
+        cleanup_errors: >-
+          {{ (cleanup_result.stdout | default('', true)
+              | regex_findall('errors=([0-9]+)')
+              | first | default('0') | int)
+             if (cleanup_idle_workers | bool) else 0 }}
+
+    - name: List live managed worker Pods
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - pods
+          - -n
+          - "{{ k8s_namespace }}"
+          - -l
+          - "netscope.io/managed-by=worker-manager"
+          - -L
+          - "netscope.io/plan"
+          - --no-headers
+      register: managed_worker_pods
+      changed_when: false
+      failed_when: false
+
+    - name: Display worker maintenance summary
+      ansible.builtin.debug:
+        msg:
+          - "Target pod: {{ target_web_pod | trim }}"
+          - >-
+            {{ ('Reconcile: reconciled=' ~ reconciled_count
+                ~ ', replaced=' ~ replaced_count
+                ~ ', unavailable=' ~ unavailable_count)
+               if (reconcile_workers | bool)
+               else 'Reconcile: skipped' }}
+          - >-
+            {{ ('Cleanup: checked=' ~ cleanup_checked
+                ~ ', removed=' ~ cleanup_deleted
+                ~ ', skipped_active=' ~ cleanup_skipped_active
+                ~ ', errors=' ~ cleanup_errors)
+               if (cleanup_idle_workers | bool)
+               else 'Cleanup: skipped (pass -e cleanup_idle_workers=true to run safe idle cleanup)' }}
+          - "Live managed worker Pods:"
+          - "{{ managed_worker_pods.stdout if (managed_worker_pods.stdout | trim | length > 0) else 'None' }}"
+
+    - name: Fail if idle cleanup reported errors
+      ansible.builtin.assert:
+        that:
+          - (cleanup_errors | int) == 0
+        fail_msg: >-
+          workers-cleanup reported {{ cleanup_errors }} error(s). Inspect the
+          output above and run ansible-playbook playbooks/diagnostics.yml.
+        quiet: true
+      when: cleanup_idle_workers | bool

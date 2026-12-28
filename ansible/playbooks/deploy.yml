@@ -7,12 +7,78 @@
   gather_facts: false
 
   vars:
+    build_image: false
+    load_image: false
+    image_name: "netscope:local"
+    docker_build_network: "host"
     rerun_migrations: false
+    require_nodeport: true
     repo_root: "{{ playbook_dir | dirname | dirname }}"
 
   tasks:
     - name: Check the Kubernetes context
       ansible.builtin.include_tasks: tasks/check_context.yml
+
+    - name: Inspect local image ID before optional build
+      ansible.builtin.command:
+        argv: [docker, image, inspect, --format, "{{ '{{.Id}}' }}", "{{ image_name }}"]
+      register: local_image_before
+      changed_when: false
+      failed_when: false
+      when: build_image | bool or load_image | bool
+
+    - name: Build application Docker image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - build
+          - "--network={{ docker_build_network }}"
+          - -t
+          - "{{ image_name }}"
+          - "{{ repo_root }}"
+      register: docker_build_result
+      when: build_image | bool
+      changed_when: true
+
+    - name: Inspect local image ID after build
+      ansible.builtin.command:
+        argv: [docker, image, inspect, --format, "{{ '{{.Id}}' }}", "{{ image_name }}"]
+      register: local_image_after
+      changed_when: false
+      when: build_image | bool
+
+    - name: Resolve local image ID
+      ansible.builtin.set_fact:
+        local_image_id: >-
+          {{ local_image_after.stdout | trim
+             if (build_image | bool)
+             else (local_image_before.stdout | default('', true) | trim) }}
+        local_image_changed: >-
+          {{ (build_image | bool) and
+             ((local_image_after.stdout | trim) != (local_image_before.stdout | default('', true) | trim)) }}
+      when: build_image | bool or load_image | bool
+
+    - name: Require local image when load_image is enabled
+      ansible.builtin.assert:
+        that:
+          - local_image_id | default('', true) | length > 0
+        fail_msg: >-
+          Local Docker image '{{ image_name }}' was not found. Pass
+          -e build_image=true -e load_image=true or build it first with:
+          docker build -t {{ image_name }} {{ repo_root }}
+        quiet: true
+      when: load_image | bool
+
+    - name: Note that a newly built image is not loaded yet
+      ansible.builtin.debug:
+        msg: >-
+          Image '{{ image_name }}' was built (id {{ local_image_id }}), but load_image is false.
+          Pass -e load_image=true (or run 'minikube image load --overwrite=true {{ image_name }}')
+          to deploy the new image into Minikube.
+      when:
+        - build_image | bool
+        - not (load_image | bool)
+        - local_image_changed | default(false) | bool
 
     - name: Apply the namespace
       ansible.builtin.include_tasks: tasks/apply.yml
@@ -35,9 +101,9 @@
           kubectl said: {{ app_secret.stderr }}
         quiet: true
 
-    - name: Apply configuration, storage and data services
+    - name: Apply configuration, RBAC, storage and data services
       ansible.builtin.include_tasks: tasks/apply.yml
-      loop: [configmap.yaml, storage.yaml, postgres.yaml, valkey.yaml]
+      loop: [configmap.yaml, rbac.yaml, storage.yaml, postgres.yaml, valkey.yaml]
       loop_control:
         loop_var: manifest
 
@@ -51,67 +117,19 @@
         argv: [kubectl, rollout, status, deployment/valkey, -n, netscope, --timeout=120s]
       changed_when: false
 
-    - name: Read the existing migration Job
+    # Read live Deployments before migration/apply so we can:
+    #  * avoid reloading/restarting when load_image=true and the image ID matches
+    #  * preserve live replicas (>1), NodePort Service type, and image-id annotations
+    - name: Read the live web Deployment
       ansible.builtin.command:
-        argv: [kubectl, get, job, netscope-migration, -n, netscope, --ignore-not-found, -o, json]
-      register: migration_job
+        argv: [kubectl, get, deployment, netscope-web, -n, netscope, --ignore-not-found, -o, json]
+      register: live_web_deployment_raw
       changed_when: false
 
-    - name: Work out the migration state
-      ansible.builtin.set_fact:
-        migration_exists: "{{ migration_job.stdout | length > 0 }}"
-        migration_succeeded: >-
-          {{ migration_job.stdout | length > 0 and
-             (migration_job.stdout | from_json).get('status', {}).get('succeeded', 0) | int > 0 }}
-        migration_failed: >-
-          {{ migration_job.stdout | length > 0 and
-             (migration_job.stdout | from_json).get('status', {}).get('conditions', [])
-             | selectattr('type', 'equalto', 'Failed')
-             | selectattr('status', 'equalto', 'True') | list | length > 0 }}
-
-    # A Job that is still running is left alone and simply waited for.
-    - name: Remove a failed or explicitly re-run migration Job
+    - name: Read the live worker Deployment
       ansible.builtin.command:
-        argv: [kubectl, delete, job, netscope-migration, -n, netscope]
-      when:
-        - migration_exists | bool
-        - migration_failed | bool or rerun_migrations | bool
-      changed_when: true
-
-    - name: Apply the database migration Job
-      ansible.builtin.command:
-        argv: [kubectl, apply, -f, "{{ repo_root }}/k8s/migration.yaml"]
-      when: not (migration_exists | bool) or migration_failed | bool or rerun_migrations | bool
-      changed_when: true
-
-    - name: Wait for database migration
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - wait
-          - --for=condition=complete
-          - job/netscope-migration
-          - -n
-          - netscope
-          - --timeout=180s
-      when: not (migration_succeeded | bool) or rerun_migrations | bool
-      changed_when: false
-
-    # web.yaml says replicas: 1 and type: ClusterIP. Applying it as-is would
-    # undo HPA scaling and the NodePort set by demo.sh, so keep the live values.
-    - name: Read the live web replica count
-      ansible.builtin.command:
-        argv:
-          - kubectl
-          - get
-          - deployment
-          - netscope-web
-          - -n
-          - netscope
-          - --ignore-not-found
-          - -o
-          - "jsonpath={.spec.replicas}"
-      register: live_replicas
+        argv: [kubectl, get, deployment, netscope-worker, -n, netscope, --ignore-not-found, -o, json]
+      register: live_worker_deployment_raw
       changed_when: false
 
     - name: Read the live web Service type
@@ -129,6 +147,189 @@
       register: live_service_type
       changed_when: false
 
+    - name: Extract live workload state
+      ansible.builtin.set_fact:
+        live_web_obj: >-
+          {{ live_web_deployment_raw.stdout | from_json
+             if (live_web_deployment_raw.stdout | length > 0) else {} }}
+        live_worker_obj: >-
+          {{ live_worker_deployment_raw.stdout | from_json
+             if (live_worker_deployment_raw.stdout | length > 0) else {} }}
+
+    - name: Extract live replica count and deployed image IDs
+      ansible.builtin.set_fact:
+        live_replicas: "{{ live_web_obj.get('spec', {}).get('replicas', 0) | int }}"
+        live_web_image_id: >-
+          {{ live_web_obj.get('spec', {}).get('template', {})
+             .get('metadata', {}).get('annotations', {})
+             .get('netscope.io/image-id', '') }}
+        live_worker_image_id: >-
+          {{ live_worker_obj.get('spec', {}).get('template', {})
+             .get('metadata', {}).get('annotations', {})
+             .get('netscope.io/image-id', '') }}
+
+    - name: Determine whether Minikube image needs loading
+      ansible.builtin.set_fact:
+        image_needs_load: >-
+          {{ (load_image | bool) and (
+               local_image_id != live_web_image_id or
+               local_image_id != live_worker_image_id
+             ) }}
+
+    - name: Load image into Minikube
+      ansible.builtin.command:
+        argv: [minikube, image, load, --overwrite=true, "{{ image_name }}"]
+      when: image_needs_load | bool
+      changed_when: true
+
+    - name: Set target image-id annotation for workloads
+      ansible.builtin.set_fact:
+        web_target_image_id: >-
+          {{ local_image_id if (load_image | bool) else live_web_image_id }}
+        worker_target_image_id: >-
+          {{ local_image_id if (load_image | bool) else live_worker_image_id }}
+
+    # Fingerprint Alembic revision files so newly added/updated migrations trigger
+    # a fresh Job even when an earlier migration Job already succeeded.
+    - name: Find Alembic migration files
+      ansible.builtin.find:
+        paths: "{{ repo_root }}/backend/migrations/versions"
+        patterns: "*.py"
+        file_type: file
+        get_checksum: true
+        checksum_algorithm: sha256
+      register: migration_files
+
+    - name: Compute Alembic migrations hash
+      ansible.builtin.set_fact:
+        migrations_hash: >-
+          {% set entries = [] -%}
+          {% for f in migration_files.files | sort(attribute='path') -%}
+          {% set _ = entries.append((f.path | basename) ~ ':' ~ f.checksum) -%}
+          {% endfor -%}
+          {{ entries | join(',') | hash('sha256') }}
+
+    - name: Read the existing migration Job
+      ansible.builtin.command:
+        argv: [kubectl, get, job, netscope-migration, -n, netscope, --ignore-not-found, -o, json]
+      register: migration_job
+      changed_when: false
+
+    - name: Work out the migration state
+      ansible.builtin.set_fact:
+        migration_obj: >-
+          {{ migration_job.stdout | from_json
+             if (migration_job.stdout | length > 0) else {} }}
+
+    - name: Evaluate migration flags
+      ansible.builtin.set_fact:
+        migration_exists: "{{ migration_job.stdout | length > 0 }}"
+        migration_succeeded: >-
+          {{ (migration_obj.get('status', {}).get('succeeded', 0) | int) > 0 }}
+        migration_failed: >-
+          {{ (migration_obj.get('status', {}).get('conditions', [])
+              | selectattr('type', 'equalto', 'Failed')
+              | selectattr('status', 'equalto', 'True') | list | length) > 0 }}
+        migration_active: >-
+          {{ (migration_obj.get('status', {}).get('active', 0) | int) > 0 }}
+        migration_prev_hash: >-
+          {{ migration_obj.get('metadata', {}).get('annotations', {})
+             .get('netscope.io/migrations-hash', '') }}
+
+    - name: Decide whether to recreate the migration Job
+      ansible.builtin.set_fact:
+        migration_needs_recreate: >-
+          {{ (migration_exists | bool) and not (migration_active | bool) and (
+               (migration_failed | bool) or
+               (rerun_migrations | bool) or
+               (image_needs_load | bool) or
+               (migration_prev_hash != migrations_hash)
+             ) }}
+
+    - name: Build migration Job manifest with revision hash annotation
+      ansible.builtin.set_fact:
+        migration_annotations: >-
+          {{ {'netscope.io/migrations-hash': migrations_hash}
+             | combine({'netscope.io/image-id': local_image_id}
+                       if (load_image | bool) else {}) }}
+
+    - name: Render migration Job manifest
+      ansible.builtin.set_fact:
+        migration_manifest: >-
+          {{ lookup('ansible.builtin.file', repo_root ~ '/k8s/migration.yaml')
+             | from_yaml
+             | combine({'metadata': {'annotations': migration_annotations}}, recursive=True) }}
+
+    # An actively running Job is left alone and simply waited for.
+    - name: Remove a failed, outdated, or explicitly re-run migration Job
+      ansible.builtin.command:
+        argv: [kubectl, delete, job, netscope-migration, -n, netscope, --wait=true]
+      when: migration_needs_recreate | bool
+      changed_when: true
+
+    - name: Apply the database migration Job
+      ansible.builtin.command:
+        argv: [kubectl, apply, -f, "-"]
+        stdin: "{{ migration_manifest | to_json }}"
+      when: not (migration_exists | bool) or (migration_needs_recreate | bool)
+      changed_when: true
+
+    - name: Wait for database migration completion
+      when: not (migration_succeeded | bool) or (migration_needs_recreate | bool) or (migration_active | bool)
+      block:
+        - name: Poll migration Job status
+          ansible.builtin.command:
+            argv: [kubectl, get, job, netscope-migration, -n, netscope, -o, json]
+          register: migration_poll
+          changed_when: false
+          retries: 36
+          delay: 5
+          until: >-
+            ((migration_poll.stdout | from_json).get('status', {}).get('conditions', [])
+             | selectattr('type', 'equalto', 'Complete')
+             | selectattr('status', 'equalto', 'True') | list | length) > 0
+            or
+            ((migration_poll.stdout | from_json).get('status', {}).get('conditions', [])
+             | selectattr('type', 'equalto', 'Failed')
+             | selectattr('status', 'equalto', 'True') | list | length) > 0
+
+        - name: Require migration Job to succeed
+          ansible.builtin.assert:
+            that:
+              - >-
+                ((migration_poll.stdout | from_json).get('status', {}).get('conditions', [])
+                 | selectattr('type', 'equalto', 'Complete')
+                 | selectattr('status', 'equalto', 'True') | list | length) > 0
+            fail_msg: "Database migration Job 'netscope-migration' did not complete successfully."
+            quiet: true
+      rescue:
+        - name: Collect migration Job diagnostics
+          ansible.builtin.command:
+            argv: [kubectl, logs, job/netscope-migration, -n, netscope, --all-containers, --tail=100]
+          register: migration_logs
+          changed_when: false
+          failed_when: false
+
+        - name: Describe migration Job
+          ansible.builtin.command:
+            argv: [kubectl, describe, job, netscope-migration, -n, netscope]
+          register: migration_describe
+          changed_when: false
+          failed_when: false
+
+        - name: Report migration failure and stop deployment
+          ansible.builtin.fail:
+            msg: |
+              Database migration Job failed. Stopping before rolling out web/worker Deployments.
+              Logs:
+              {{ migration_logs.stdout | default('', true) }}
+              {{ migration_logs.stderr | default('', true) }}
+              Describe:
+              {{ migration_describe.stdout | default('', true) }}
+
+    # web.yaml says replicas: 1 and type: ClusterIP. Applying it as-is would
+    # undo HPA scaling and the NodePort set by demo.sh, so keep the live values.
+    # Also preserve/apply netscope.io/image-id so unchanged images never restart Pods.
     - name: Merge live values into the web manifest (the file is not modified)
       ansible.builtin.set_fact:
         web_items: "{{ web_items | default([]) + [item | combine(override, recursive=True)] }}"
@@ -138,9 +339,17 @@
       loop_control:
         label: "{{ item.kind }}/{{ item.metadata.name }}"
       vars:
+        web_spec_override: >-
+          {{ {'replicas': live_replicas | int}
+             if (live_replicas | int) > 1
+             else {} }}
+        web_annotation_override: >-
+          {{ {'template': {'metadata': {'annotations': {'netscope.io/image-id': web_target_image_id}}}}
+             if (web_target_image_id | length > 0)
+             else {} }}
         override: >-
-          {{ {'spec': {'replicas': live_replicas.stdout | int}}
-             if item.kind == 'Deployment' and (live_replicas.stdout | default('0', true) | int) > 1
+          {{ {'spec': web_spec_override | combine(web_annotation_override, recursive=True)}
+             if item.kind == 'Deployment' and ((web_spec_override | length > 0) or (web_annotation_override | length > 0))
              else {'spec': {'type': 'NodePort'}}
              if item.kind == 'Service' and live_service_type.stdout == 'NodePort'
              else {} }}
@@ -151,11 +360,28 @@
         manifest: web.yaml
         manifest_stdin: "{{ {'apiVersion': 'v1', 'kind': 'List', 'items': web_items} | to_json }}"
 
-    - name: Apply the worker Deployment and HPA
+    - name: Merge image-id annotation into the worker manifest (the file is not modified)
+      ansible.builtin.set_fact:
+        worker_manifest: >-
+          {{ lookup('ansible.builtin.file', repo_root ~ '/k8s/worker.yaml')
+             | from_yaml
+             | combine(worker_override, recursive=True) }}
+      vars:
+        worker_override: >-
+          {{ {'spec': {'template': {'metadata': {'annotations': {'netscope.io/image-id': worker_target_image_id}}}}}
+             if (worker_target_image_id | length > 0)
+             else {} }}
+
+    - name: Apply the worker Deployment
       ansible.builtin.include_tasks: tasks/apply.yml
-      loop: [worker.yaml, hpa.yaml]
-      loop_control:
-        loop_var: manifest
+      vars:
+        manifest: worker.yaml
+        manifest_stdin: "{{ worker_manifest | to_json }}"
+
+    - name: Apply the HPA
+      ansible.builtin.include_tasks: tasks/apply.yml
+      vars:
+        manifest: hpa.yaml
 
     - name: Wait for web deployment
       ansible.builtin.command:
@@ -167,6 +393,142 @@
         argv: [kubectl, rollout, status, deployment/netscope-worker, -n, netscope, --timeout=180s]
       changed_when: false
 
-    - name: Display deployment result
+    - name: Read web Deployment status for access check
+      ansible.builtin.command:
+        argv: [kubectl, get, deployment, netscope-web, -n, netscope, -o, json]
+      register: deployed_web_status
+      changed_when: false
+
+    - name: Extract available web replicas
+      ansible.builtin.set_fact:
+        web_available_replicas: >-
+          {{ (deployed_web_status.stdout | from_json).get('status', {}).get('availableReplicas', 0) | int }}
+
+    - name: Require web Deployment to have available replicas
+      ansible.builtin.assert:
+        that:
+          - (web_available_replicas | int) >= 1
+        fail_msg: >-
+          Deployment 'netscope-web' has {{ web_available_replicas }} available replicas.
+          Check Pod status with: ansible-playbook playbooks/diagnostics.yml
+        quiet: true
+
+    - name: Read web Service for NodePort URL
+      ansible.builtin.command:
+        argv: [kubectl, get, service, netscope-web, -n, netscope, -o, json]
+      register: web_service_raw
+      changed_when: false
+      when: require_nodeport | bool
+
+    - name: Parse web Service type and NodePort
+      ansible.builtin.set_fact:
+        web_service_type: "{{ web_svc_obj.get('spec', {}).get('type', '') }}"
+        web_node_port: >-
+          {{ (http_ports | first).get('nodePort', '')
+             if (http_ports | length > 0)
+             else ((all_ports | first).get('nodePort', '') if (all_ports | length > 0) else '') }}
+      vars:
+        web_svc_obj: "{{ web_service_raw.stdout | from_json }}"
+        all_ports: "{{ web_svc_obj.get('spec', {}).get('ports', []) }}"
+        http_ports: "{{ all_ports | selectattr('name', 'defined') | selectattr('name', 'equalto', 'http') | list }}"
+      when: require_nodeport | bool
+
+    - name: Require web Service to be type NodePort with an assigned NodePort
+      ansible.builtin.assert:
+        that:
+          - web_service_type == 'NodePort'
+          - (web_node_port | string | trim | length > 0) and (web_node_port | int > 0)
+        fail_msg: >-
+          Service 'netscope-web' must be type NodePort with an assigned nodePort
+          (got type='{{ web_service_type | default('unknown', true) }}',
+          nodePort='{{ web_node_port | default('none', true) }}').
+          This playbook preserves existing NodePort Services and does not modify
+          ClusterIP automatically. Patch once with:
+          kubectl patch svc netscope-web -n netscope -p '{"spec":{"type":"NodePort"}}'
+          (or pass -e require_nodeport=false for ClusterIP-only environments such as CI).
+        quiet: true
+      when: require_nodeport | bool
+
+    - name: Retrieve Minikube IP
+      ansible.builtin.command:
+        argv: [minikube, ip]
+      register: minikube_ip_cmd
+      changed_when: false
+      failed_when: false
+      when: require_nodeport | bool
+
+    - name: Require a valid Minikube IP
+      ansible.builtin.assert:
+        that:
+          - minikube_ip_cmd.rc == 0
+          - (minikube_ip_cmd.stdout | trim | length) > 0
+        fail_msg: >-
+          Could not retrieve Minikube IP via 'minikube ip':
+          {{ minikube_ip_cmd.stderr | default('', true) | trim }}
+        quiet: true
+      when: require_nodeport | bool
+
+    - name: Build web UI URL
+      ansible.builtin.set_fact:
+        web_ui_url: "http://{{ minikube_ip_cmd.stdout | trim }}:{{ web_node_port | int }}"
+      when: require_nodeport | bool
+
+    - name: Read Minikube driver (best-effort)
+      ansible.builtin.command:
+        argv: [minikube, profile, list, -o, json]
+      register: minikube_profile_raw
+      changed_when: false
+      failed_when: false
+      when: require_nodeport | bool
+
+    - name: Extract Minikube driver name
+      ansible.builtin.set_fact:
+        minikube_driver: >-
+          {% set found = [] -%}
+          {% if minikube_profile_raw.rc == 0 and (minikube_profile_raw.stdout | default('', true) | length > 0) -%}
+          {% for p in (minikube_profile_raw.stdout | from_json).get('valid', []) -%}
+          {% if p.get('Name') == 'minikube' -%}
+          {% set _ = found.append(p.get('Config', {}).get('Driver', 'unknown')) -%}
+          {% endif -%}
+          {% endfor -%}
+          {% endif -%}
+          {{ found | first | default('unknown') }}
+      when: require_nodeport | bool
+
+    - name: Check web UI reachability via NodePort URL (read-only)
+      ansible.builtin.uri:
+        url: "{{ web_ui_url }}/api/v1/health"
+        method: GET
+        return_content: false
+        status_code: 200
+        timeout: 5
+      register: nodeport_probe
+      changed_when: false
+      failed_when: false
+      when: require_nodeport | bool
+
+    - name: Display deployment result and web UI access
       ansible.builtin.debug:
-        msg: "NetScope deployment completed successfully."
+        msg: >-
+          {{
+            [
+              "NetScope deployment completed successfully.",
+              "Available web replicas: " ~ web_available_replicas,
+              "Service: netscope-web (NodePort " ~ (web_node_port | int) ~ ")",
+              "Minikube driver: " ~ (minikube_driver | default('unknown') | trim),
+              "Web UI URL: " ~ web_ui_url,
+              (
+                "Host reachability: OK (HTTP 200 from " ~ web_ui_url ~ "/api/v1/health)"
+                if (nodeport_probe.status | default(0) | int) == 200
+                else "Host reachability WARNING: could not reach " ~ web_ui_url
+                     ~ " directly from this host (" ~ (nodeport_probe.msg | default('unreachable'))
+                     ~ "). Direct NodePort access depends on the Minikube driver and host routing."
+              )
+            ]
+            if (require_nodeport | bool)
+            else [
+              "NetScope deployment completed successfully.",
+              "Available web replicas: " ~ web_available_replicas,
+              "Web UI URL check skipped (require_nodeport=false)."
+            ]
+          }}
