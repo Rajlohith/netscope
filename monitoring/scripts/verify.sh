@@ -98,7 +98,13 @@ fi
 mapfile -t exprs < <(jq -r '.panels[] | select(.targets) | .targets[].expr' "$DASHBOARD_JSON")
 mapfile -t metric_names < <(printf '%s\n' "${exprs[@]}" | grep -oE '\b(kube|container)_[a-z_]+' | sort -u)
 for m in "${metric_names[@]}"; do
-  c="$(prom_query "count($m)" 2>/dev/null | jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo 0)"
+  c="0"
+  for attempt in 1 2 3 4; do
+    c="$(prom_query "count($m)" 2>/dev/null | jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo 0)"
+    [[ "$c" != "0" ]] && break
+    $app_present && [[ $attempt -lt 4 ]] && sleep 10
+    ! $app_present && break
+  done
   if [[ "$c" != "0" ]]; then
     pass "metric exists: $m"
   elif $app_present; then

@@ -12,16 +12,23 @@ user roles, or additional subscription tiers.
 
 from __future__ import annotations
 
+import atexit
+import base64
 import logging
+import os
 import shutil
+import socket
+import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from dataclasses import dataclass
 from datetime import timezone
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable
+from urllib.parse import quote_plus
 
 from PIL import Image, ImageTk, UnidentifiedImageError
 
@@ -29,6 +36,9 @@ REPO_ROOT = Path(__file__).resolve().parent
 BACKEND_DIR = REPO_ROOT / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+# Remember whether the caller explicitly supplied NETSCOPE_DATABASE_URL before .env is loaded.
+_EXPLICIT_DATABASE_URL = os.environ.get("NETSCOPE_DATABASE_URL")
 
 try:
     from dotenv import load_dotenv
@@ -156,15 +166,201 @@ class DeletionResult:
     cleanup_errors: list[str]
 
 
+def _safe_db_target(uri: str | None) -> str:
+    """Format a database URI for display without ever exposing credentials."""
+    if not uri:
+        return "unknown"
+    try:
+        from sqlalchemy.engine import make_url
+
+        url = make_url(uri)
+        if url.drivername.startswith("sqlite"):
+            return f"sqlite ({url.database or ':memory:'})"
+        host = url.host or "localhost"
+        port = f":{url.port}" if url.port else ""
+        dbname = url.database or ""
+        return f"{host}{port}/{dbname}"
+    except Exception:
+        return "configured database"
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters so literals match exactly."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _find_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _should_auto_connect_minikube(explicit_url: str | None, *, use_local: bool) -> bool:
+    """Return True unless the caller opted into local mode or a custom non-default DB URL."""
+    if use_local:
+        return False
+    if not explicit_url:
+        return True
+    try:
+        from sqlalchemy.engine import make_url
+
+        url = make_url(explicit_url)
+        # Shells that ran `source .env` export localhost:5432/netscope; prefer an active
+        # Minikube cluster over that stale default unless --local is passed.
+        is_default_local = (
+            url.drivername.startswith("postgresql")
+            and (url.host in ("localhost", "127.0.0.1", "::1", None))
+            and (url.port in (5432, None))
+            and (url.database == "netscope")
+        )
+        return is_default_local
+    except Exception:
+        return False
+
+
+class _MinikubePostgresBridge:
+    """Ephemeral loopback port-forward to Minikube's svc/postgres (owned by this process only)."""
+
+    def __init__(self, namespace: str = "netscope", service: str = "postgres") -> None:
+        self.namespace = namespace
+        self.service = service
+        self._proc: subprocess.Popen | None = None
+        self.local_port: int | None = None
+        self.last_error: str | None = None
+
+    def _run_kubectl(self, args: list[str], timeout: float = 8.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["kubectl", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def start(self) -> str | None:
+        """Start port-forward if Minikube netscope/postgres is active; return DB URI or None."""
+        self.last_error = None
+        if not shutil.which("kubectl"):
+            self.last_error = "kubectl not found on PATH"
+            return None
+        try:
+            ctx = self._run_kubectl(["config", "current-context"])
+            if ctx.returncode != 0:
+                self.last_error = f"kubectl current-context failed: {ctx.stderr.strip() or 'no context'}"
+                return None
+            if ctx.stdout.strip() != "minikube":
+                self.last_error = f"kubectl context is '{ctx.stdout.strip()}' (expected 'minikube')"
+                return None
+
+            svc = self._run_kubectl(["get", "svc", self.service, "-n", self.namespace, "-o", "name"])
+            if svc.returncode != 0 or not svc.stdout.strip():
+                self.last_error = f"service {self.namespace}/{self.service} not found"
+                return None
+
+            sec = self._run_kubectl(
+                [
+                    "get",
+                    "secret",
+                    "netscope-secrets",
+                    "-n",
+                    self.namespace,
+                    "-o",
+                    "jsonpath={.data.POSTGRES_PASSWORD}",
+                ]
+            )
+            if sec.returncode != 0 or not sec.stdout.strip():
+                self.last_error = f"secret {self.namespace}/netscope-secrets missing POSTGRES_PASSWORD"
+                return None
+            password = base64.b64decode(sec.stdout.strip()).decode("utf-8")
+            if not password:
+                self.last_error = f"secret {self.namespace}/netscope-secrets has empty POSTGRES_PASSWORD"
+                return None
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return None
+
+        port = _find_free_loopback_port()
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    "kubectl",
+                    "port-forward",
+                    "--address",
+                    "127.0.0.1",
+                    "-n",
+                    self.namespace,
+                    f"svc/{self.service}",
+                    f"{port}:5432",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            self._proc = None
+            self.last_error = f"could not launch kubectl port-forward: {exc}"
+            return None
+
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.15)
+
+        if not ready:
+            detail = ""
+            if self._proc is not None and self._proc.poll() is not None and self._proc.stderr is not None:
+                try:
+                    detail = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
+                except OSError:
+                    detail = ""
+            self.last_error = detail or f"timed out waiting for port-forward on 127.0.0.1:{port}"
+            self.stop()
+            return None
+
+        self.local_port = port
+        encoded_pw = quote_plus(password)
+        return f"postgresql+psycopg://netscope:{encoded_pw}@127.0.0.1:{port}/netscope"
+
+    def stop(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self.local_port = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+
 class OperatorBackend:
     """Thin adapter around the existing Flask app context, models, and services."""
 
-    def __init__(self, flask_app=None) -> None:
+    def __init__(self, flask_app=None, *, source_label: str = "") -> None:
         if flask_app is None:
             from app import create_app
 
             flask_app = create_app()
         self.app = flask_app
+        self._source_label = source_label
+
+    @property
+    def db_target(self) -> str:
+        target = _safe_db_target(self.app.config.get("SQLALCHEMY_DATABASE_URI"))
+        return f"{self._source_label} · {target}" if self._source_label else target
 
     def _to_snapshot(self, req) -> RequestSnapshot:
         from app.services import evidence_storage
@@ -337,6 +533,8 @@ class OperatorBackend:
     # --- User Management & Plan Changes ---
 
     def list_users(self, search: str = "", plan_filter: str = "all") -> list[UserSnapshot]:
+        from sqlalchemy import String, cast, func, or_
+
         from app.extensions import db
         from app.orm import User
         from app.plans import UserPlan
@@ -346,9 +544,19 @@ class OperatorBackend:
                 stmt = db.select(User).order_by(User.created_at.desc(), User.email.asc())
                 term = (search or "").strip().lower()
                 if term:
-                    stmt = stmt.where(User.email.ilike(f"%{term}%"))
-                if plan_filter and plan_filter != "all":
-                    stmt = stmt.where(User.plan == UserPlan(plan_filter.lower()))
+                    pattern = f"%{_escape_like(term)}%"
+                    id_pattern = f"%{_escape_like(term.replace('-', ''))}%"
+                    stmt = stmt.where(
+                        or_(
+                            func.lower(User.email).like(pattern, escape="\\"),
+                            func.replace(func.lower(cast(User.id, String)), "-", "").like(
+                                id_pattern, escape="\\"
+                            ),
+                        )
+                    )
+                normalized_plan = (plan_filter or "all").strip().lower()
+                if normalized_plan and normalized_plan != "all":
+                    stmt = stmt.where(User.plan == UserPlan(normalized_plan))
                 users = db.session.execute(stmt).scalars().all()
                 return [self._to_user_snapshot(u) for u in users]
             finally:
@@ -757,8 +965,8 @@ class OperatorApp:
         self._build_users_tab()
         self._build_requests_tab()
 
-        # Bottom status bar
-        self._status_var = tk.StringVar(value="Ready.")
+        # Bottom status bar (shows active DB target without credentials)
+        self._status_var = tk.StringVar(value=f"Ready.  |  DB: {self.backend.db_target}")
         status_bar = ttk.Label(
             self.root,
             textvariable=self._status_var,
@@ -830,7 +1038,7 @@ class OperatorApp:
         toolbar = ttk.Frame(left)
         toolbar.pack(fill="x", pady=(0, 6))
 
-        ttk.Label(toolbar, text="Email:").pack(side="left")
+        ttk.Label(toolbar, text="Search:").pack(side="left")
         self._user_search_var = tk.StringVar()
         search_entry = ttk.Entry(toolbar, textvariable=self._user_search_var, width=20)
         search_entry.pack(side="left", padx=(4, 8))
@@ -852,6 +1060,11 @@ class OperatorApp:
             toolbar, text="Search / Refresh", command=self.refresh_users
         )
         self._users_refresh_btn.pack(side="left")
+
+        self._users_clear_btn = ttk.Button(
+            toolbar, text="Clear", command=self._clear_user_filters
+        )
+        self._users_clear_btn.pack(side="left", padx=(4, 0))
 
         self._users_count_var = tk.StringVar(value="")
         ttk.Label(toolbar, textvariable=self._users_count_var, foreground="#475569").pack(side="right")
@@ -1082,23 +1295,38 @@ class OperatorApp:
 
     def _finish_ok(self, result: object, on_success: Callable[[object], None]) -> None:
         self._busy = False
-        self._status_var.set("Ready.")
+        self._status_var.set(f"Ready.  |  DB: {self.backend.db_target}")
         on_success(result)
         self._update_all_buttons()
 
     def _finish_error(self, exc: Exception) -> None:
         self._busy = False
-        self._status_var.set("Error occurred.")
+        self._status_var.set(f"Error occurred.  |  DB: {self.backend.db_target}")
         self._update_all_buttons()
-        messagebox.showerror("Operation failed", str(exc), parent=self.root)
+        msg = str(exc)
+        low = msg.lower()
+        if "connection refused" in low or "connection failed" in low or "could not connect" in low:
+            msg = (
+                f"Cannot connect to database: {self.backend.db_target}\n\n"
+                "If NetScope is running on Minikube, forward svc/postgres and pass "
+                "NETSCOPE_DATABASE_URL when launching operator_app.py.\n\n"
+                f"Details: {msg}"
+            )
+        messagebox.showerror("Operation failed", msg, parent=self.root)
 
     def _update_all_buttons(self) -> None:
         btn_state = "disabled" if self._busy else "normal"
         self._dash_refresh_btn.configure(state=btn_state)
         self._users_refresh_btn.configure(state=btn_state)
+        self._users_clear_btn.configure(state=btn_state)
         self._refresh_btn.configure(state=btn_state)
         self._update_action_buttons()
         self._update_user_buttons()
+
+    def _clear_user_filters(self) -> None:
+        self._user_search_var.set("")
+        self._user_plan_var.set("all")
+        self.refresh_users()
 
     # --- Data refreshes ---
 
@@ -1470,11 +1698,42 @@ class OperatorApp:
         )
 
 
-def main() -> None:
-    backend = OperatorBackend()
-    root = tk.Tk()
-    OperatorApp(root, backend)
-    root.mainloop()
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    use_local = "--local" in args or os.environ.get("NETSCOPE_OPERATOR_USE_LOCAL") == "1"
+
+    bridge: _MinikubePostgresBridge | None = None
+    source_label = "env" if _EXPLICIT_DATABASE_URL else "local"
+
+    if _should_auto_connect_minikube(_EXPLICIT_DATABASE_URL, use_local=use_local):
+        candidate = _MinikubePostgresBridge()
+        mk_uri = candidate.start()
+        if mk_uri:
+            bridge = candidate
+            os.environ["NETSCOPE_DATABASE_URL"] = mk_uri
+            source_label = "minikube"
+            atexit.register(bridge.stop)
+            print(
+                f"Connected to Minikube PostgreSQL via 127.0.0.1:{bridge.local_port}/netscope",
+                file=sys.stderr,
+            )
+        else:
+            reason = f" ({candidate.last_error})" if candidate.last_error else ""
+            print(
+                f"Minikube PostgreSQL unavailable{reason}; falling back to local NETSCOPE_DATABASE_URL.",
+                file=sys.stderr,
+            )
+    elif use_local:
+        print("Using local NETSCOPE_DATABASE_URL (--local).", file=sys.stderr)
+
+    try:
+        backend = OperatorBackend(source_label=source_label)
+        root = tk.Tk()
+        OperatorApp(root, backend)
+        root.mainloop()
+    finally:
+        if bridge is not None:
+            bridge.stop()
 
 
 if __name__ == "__main__":

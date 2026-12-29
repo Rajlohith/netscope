@@ -259,6 +259,144 @@ def test_load_evidence_image_handles_missing_and_invalid_files(tmp_path):
     assert img is None and "valid" in err.lower()
 
 
+def test_user_search_handles_wildcards_user_id_and_plan_case(app, auth_client, make_client):
+    backend = operator_app.OperatorBackend(app)
+
+    u1 = make_client()
+    assert register(u1, "john_doe@example.com").status_code == 201
+    u2 = make_client()
+    assert register(u2, "johnxdoe@example.com").status_code == 201
+    backend.change_user_plan("john_doe@example.com", "pro")
+
+    # Underscore must match literally, not as a SQL single-char wildcard.
+    assert [u.email for u in backend.list_users(search="john_doe")] == ["john_doe@example.com"]
+    assert [u.email for u in backend.list_users(search="  JOHN_DOE@  ")] == ["john_doe@example.com"]
+    # Percent sign must match literally (no users contain '%').
+    assert backend.list_users(search="%") == []
+
+    # Search by User ID full UUID and 8-char prefix shown in the UI table.
+    john = db.session.execute(db.select(User).filter_by(email="john_doe@example.com")).scalar_one()
+    assert [u.email for u in backend.list_users(search=str(john.id))] == ["john_doe@example.com"]
+    assert [u.email for u in backend.list_users(search=str(john.id)[:8].upper())] == ["john_doe@example.com"]
+
+    # Plan filter normalization.
+    assert [u.email for u in backend.list_users(plan_filter="  PRO ")] == ["john_doe@example.com"]
+    assert len(backend.list_users(plan_filter="ALL")) == 3
+    assert len(backend.list_users(plan_filter="")) == 3
+
+
+def test_safe_db_target_redacts_credentials():
+    target = operator_app._safe_db_target(
+        "postgresql+psycopg://netscope:supersecretpass@127.0.0.1:5433/netscope"
+    )
+    assert "supersecretpass" not in target
+    assert target == "127.0.0.1:5433/netscope"
+    assert "sqlite" in operator_app._safe_db_target("sqlite:///:memory:")
+
+
+def test_minikube_bridge_connects_encodes_password_and_stops(monkeypatch):
+    import base64
+    import subprocess
+
+    pw = "p@ss:word/123"
+    encoded_b64 = base64.b64encode(pw.encode()).decode()
+
+    class FakeProc:
+        def __init__(self):
+            self.terminated = False
+            self.stderr = io.BytesIO()
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminated = True
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_proc = FakeProc()
+    monkeypatch.setattr(operator_app.shutil, "which", lambda _cmd: "/usr/bin/kubectl")
+    monkeypatch.setattr(operator_app, "_find_free_loopback_port", lambda: 54321)
+    monkeypatch.setattr(operator_app.socket, "create_connection", lambda *a, **k: FakeConn())
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: fake_proc)
+
+    bridge = operator_app._MinikubePostgresBridge()
+
+    def fake_kubectl(args, timeout=5.0):
+        if args[:2] == ["config", "current-context"]:
+            return subprocess.CompletedProcess(args, 0, stdout="minikube\n", stderr="")
+        if args[:3] == ["get", "svc", "postgres"]:
+            return subprocess.CompletedProcess(args, 0, stdout="service/postgres\n", stderr="")
+        if args[:3] == ["get", "secret", "netscope-secrets"]:
+            return subprocess.CompletedProcess(args, 0, stdout=encoded_b64, stderr="")
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(bridge, "_run_kubectl", fake_kubectl)
+    uri = bridge.start()
+    assert uri is not None
+    assert "p%40ss%3Aword%2F123" in uri
+    assert "@127.0.0.1:54321/netscope" in uri
+    assert bridge.local_port == 54321
+    assert "p@ss:word/123" not in operator_app._safe_db_target(uri)
+
+    bridge.stop()
+    assert fake_proc.terminated is True
+    assert bridge.local_port is None
+
+
+def test_minikube_bridge_returns_none_when_context_not_minikube(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(operator_app.shutil, "which", lambda _cmd: "/usr/bin/kubectl")
+    bridge = operator_app._MinikubePostgresBridge()
+    monkeypatch.setattr(
+        bridge,
+        "_run_kubectl",
+        lambda args, timeout=8.0: subprocess.CompletedProcess(args, 0, stdout="other-ctx\n", stderr=""),
+    )
+    assert bridge.start() is None
+    assert bridge.last_error and "other-ctx" in bridge.last_error
+
+
+def test_should_auto_connect_minikube():
+    # No explicit URL or stale sourced .env default -> auto-connect to Minikube.
+    assert operator_app._should_auto_connect_minikube(None, use_local=False) is True
+    assert (
+        operator_app._should_auto_connect_minikube(
+            "postgresql+psycopg://netscope:netscope@localhost:5432/netscope", use_local=False
+        )
+        is True
+    )
+    assert (
+        operator_app._should_auto_connect_minikube(
+            "postgresql+psycopg://netscope:netscope@127.0.0.1:5432/netscope", use_local=False
+        )
+        is True
+    )
+    # Explicit --local or custom port/host -> respect caller override.
+    assert operator_app._should_auto_connect_minikube(None, use_local=True) is False
+    assert (
+        operator_app._should_auto_connect_minikube(
+            "postgresql+psycopg://netscope:pass@127.0.0.1:5433/netscope", use_local=False
+        )
+        is False
+    )
+    assert (
+        operator_app._should_auto_connect_minikube("sqlite:///:memory:", use_local=False) is False
+    )
+
+
 @pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="No X11 DISPLAY available")
 def test_operator_tkinter_window_constructs(app):
     import tkinter as tk
