@@ -9,13 +9,14 @@
 # (whether to run the Locust HPA demo), and finishes with status + links.
 #
 # Options (all optional):
-#   --users N             Locust simulated users (default: 200, env: NETSCOPE_LOCUST_USERS)
-#   --spawn-rate N        Locust spawn rate /s   (default: 15,  env: NETSCOPE_LOCUST_SPAWN_RATE)
-#   --duration DUR        Locust run duration    (default: 2m,  env: NETSCOPE_LOCUST_DURATION)
 #   --build-image         Force Ansible build_image=true and load_image=true
 #   --skip-monitoring     Skip Prometheus/Grafana setup & port-forward
 #   --grafana-port PORT   Local port for Grafana port-forward (default: 3000)
 #   -h, --help            Show this help message
+#
+# Locust runs a single continuous LoadTestShape (load-testing/locust_demo_shape.py):
+#   10 -> 50 -> 100 -> 150 -> 200 (60s peak) -> 150 -> 100 -> 50 -> 0 (150s total).
+# Set NETSCOPE_SCALE_DOWN_WATCH_SECONDS (default: 390) to adjust post-load watch time.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,9 +33,7 @@ RUNTIME="${NETSCOPE_FULL_DEMO_RUNTIME:-$ROOT/.demo-runtime/full-demo}"
 source "$ROOT/monitoring/scripts/common.sh"
 
 # Configurable parameters (CLI flags override env vars)
-LOCUST_USERS="${NETSCOPE_LOCUST_USERS:-200}"
-LOCUST_SPAWN_RATE="${NETSCOPE_LOCUST_SPAWN_RATE:-15}"
-LOCUST_DURATION="${NETSCOPE_LOCUST_DURATION:-2m}"
+SCALE_DOWN_WATCH_SECONDS="${NETSCOPE_SCALE_DOWN_WATCH_SECONDS:-390}"
 FORCE_BUILD_IMAGE="${NETSCOPE_BUILD_IMAGE:-0}"
 SKIP_MONITORING="${NETSCOPE_SKIP_MONITORING:-0}"
 GRAFANA_PORT="${GRAFANA_LOCAL_PORT:-3000}"
@@ -46,7 +45,7 @@ LOCUST_PID=""
 WATCH_PIDS=()
 APP_URL=""
 LOCUST_BIN=""
-LOCUST_FILE="$ROOT/load-testing/locustfile.py"
+LOCUST_FILE="$ROOT/load-testing/locust_demo_shape.py"
 LOCUST_STATUS="skipped"
 HPA_START_REPLICAS="n/a"
 HPA_PEAK_REPLICAS="0"
@@ -62,22 +61,13 @@ OPENED_GRAFANA_URL=false
 # ----------------------------------------------------------------- CLI parsing
 
 show_help() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}"
+  sed -n '2,20p' "${BASH_SOURCE[0]}"
   exit 0
 }
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --users)
-        [[ $# -ge 2 ]] || die "--users requires a value"
-        LOCUST_USERS="$2"; shift 2 ;;
-      --spawn-rate)
-        [[ $# -ge 2 ]] || die "--spawn-rate requires a value"
-        LOCUST_SPAWN_RATE="$2"; shift 2 ;;
-      --duration)
-        [[ $# -ge 2 ]] || die "--duration requires a value"
-        LOCUST_DURATION="$2"; shift 2 ;;
       --build-image)
         FORCE_BUILD_IMAGE=1; shift ;;
       --skip-monitoring)
@@ -92,9 +82,7 @@ parse_args() {
     esac
   done
 
-  [[ "$LOCUST_USERS" =~ ^[1-9][0-9]*$ ]] || die "--users must be a positive integer (got '$LOCUST_USERS')"
-  [[ "$LOCUST_SPAWN_RATE" =~ ^[1-9][0-9]*$ ]] || die "--spawn-rate must be a positive integer (got '$LOCUST_SPAWN_RATE')"
-  [[ "$LOCUST_DURATION" =~ ^[1-9][0-9]*[smh]?$ ]] || die "--duration must look like 30s, 2m, or 1h (got '$LOCUST_DURATION')"
+  [[ "$SCALE_DOWN_WATCH_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "NETSCOPE_SCALE_DOWN_WATCH_SECONDS must be a positive integer (got '$SCALE_DOWN_WATCH_SECONDS')"
   [[ "$GRAFANA_PORT" =~ ^[1-9][0-9]*$ ]] || die "--grafana-port must be a positive integer (got '$GRAFANA_PORT')"
 }
 
@@ -170,9 +158,6 @@ build_locust_cmd() {
     -f "$LOCUST_FILE"
     --host "$target_url"
     --headless
-    -u "$LOCUST_USERS"
-    -r "$LOCUST_SPAWN_RATE"
-    -t "$LOCUST_DURATION"
     --only-summary
   )
 }
@@ -372,7 +357,7 @@ stage_preflight() {
     ansible/ansible.cfg ansible/inventory.ini \
     ansible/playbooks/prerequisites.yml ansible/playbooks/deploy.yml ansible/playbooks/verify.yml \
     monitoring/scripts/install.sh monitoring/scripts/verify.sh monitoring/scripts/grafana-access.sh \
-    load-testing/locustfile.py; do
+    load-testing/locustfile.py load-testing/locust_demo_shape.py; do
     if [[ ! -f "$ROOT/$rf" ]]; then
       fail "Missing required project file: $rf"
       missing=$((missing + 1))
@@ -583,11 +568,14 @@ stage_locust_hpa() {
   build_locust_cmd "$APP_URL"
 
   local locust_log="$RUNTIME/locust.log"
+  local progress_file="$RUNTIME/locust-progress.json"
+  local stage_file="$RUNTIME/locust-stage.json"
   local hpa_watch_log="$RUNTIME/hpa-watch.log"
   local pod_watch_log="$RUNTIME/web-pods-watch.log"
   : >"$locust_log"
   : >"$hpa_watch_log"
   : >"$pod_watch_log"
+  rm -f "$progress_file" "$stage_file"
 
   HPA_START_REPLICAS="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || echo 1)"
   HPA_START_REPLICAS="${HPA_START_REPLICAS:-1}"
@@ -596,7 +584,8 @@ stage_locust_hpa() {
   HPA_PEAK_CPU_PCT=0
   HPA_REACHED_MAX="no"
 
-  echo "Running: ${LOCUST_CMD[*]}"
+  echo "Running single continuous Locust process (150s ramp profile, max 200 users):"
+  echo "  ${LOCUST_CMD[*]}"
   echo
 
   kubectl get hpa "$HPA" -n "$NAMESPACE" -w >>"$hpa_watch_log" 2>&1 &
@@ -604,21 +593,30 @@ stage_locust_hpa() {
   kubectl get pods -n "$NAMESPACE" -l app=netscope-web -w >>"$pod_watch_log" 2>&1 &
   WATCH_PIDS+=($!)
 
-  "${LOCUST_CMD[@]}" >>"$locust_log" 2>&1 &
+  NETSCOPE_LOCUST_PROGRESS_FILE="$progress_file" \
+  NETSCOPE_LOCUST_STAGE_FILE="$stage_file" \
+    "${LOCUST_CMD[@]}" >>"$locust_log" 2>&1 &
   LOCUST_PID=$!
   LOCUST_STATUS="running"
 
   local stopped_early=false
   trap 'stopped_early=true; stop_locust' INT
 
-  printf '%-10s %-18s %-14s %-16s\n' "TIME" "CPU / TARGET" "HPA DES/CUR" "WEB PODS READY"
+  printf '%-10s %-24s %-8s %-14s %-13s %-14s\n' "TIME" "STAGE" "USERS" "CPU / TARGET" "HPA DES/CUR" "WEB PODS READY"
   while [[ -n "$LOCUST_PID" ]] && kill -0 "$LOCUST_PID" 2>/dev/null; do
-    local cpu_pct cur_rep des_rep ready_pods
+    local stage_label="Starting..." user_count="0" cpu_pct cur_rep des_rep ready_pods
+    if [[ -r "$stage_file" ]]; then
+      stage_label="$(jq -r '.stage // "Starting..."' "$stage_file" 2>/dev/null || echo "Starting...")"
+    fi
+    if [[ -r "$progress_file" ]]; then
+      user_count="$(jq -r '.user_count // 0' "$progress_file" 2>/dev/null || echo "0")"
+    fi
     cpu_pct="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}' 2>/dev/null || echo "?")"
     des_rep="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.desiredReplicas}' 2>/dev/null || echo "?")"
     cur_rep="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || echo "?")"
     ready_pods="$(kubectl get deploy "$SERVICE" -n "$NAMESPACE" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")"
-    printf '%-10s %-18s %-14s %-16s\n' "$(date +%H:%M:%S)" "${cpu_pct}% / 50%" "${des_rep} / ${cur_rep}" "${ready_pods:-0}"
+    printf '%-10s %-24s %-8s %-14s %-13s %-14s\n' \
+      "$(date +%H:%M:%S)" "$stage_label" "$user_count" "${cpu_pct}% / 50%" "${des_rep} / ${cur_rep}" "${ready_pods:-0}"
 
     if [[ "$cpu_pct" =~ ^[0-9]+$ ]] && (( cpu_pct > HPA_PEAK_CPU_PCT )); then
       HPA_PEAK_CPU_PCT="$cpu_pct"
@@ -665,10 +663,12 @@ stage_locust_hpa() {
     warn "No scale-up occurred (initial=$HPA_START_REPLICAS, peak=$HPA_PEAK_REPLICAS, max=${HPA_MAX_REPLICAS:-unknown}, peak CPU=${HPA_PEAK_CPU_PCT}%, reached max=$HPA_REACHED_MAX)."
   fi
 
-  echo "Observing scale-down automatically (up to 2 minutes; Ctrl+C to finish early)..."
+  local watch_steps=$(( (SCALE_DOWN_WATCH_SECONDS + 4) / 5 ))
+  local watch_mins=$(( (SCALE_DOWN_WATCH_SECONDS + 59) / 60 ))
+  echo "Observing scale-down automatically (up to ${watch_mins} min / ${SCALE_DOWN_WATCH_SECONDS}s for 300s stabilization + gradual removal; Ctrl+C to finish early)..."
   local stop_watch=false
   trap 'stop_watch=true' INT
-  for _ in $(seq 1 24); do
+  for _ in $(seq 1 "$watch_steps"); do
     $stop_watch && break
     local cpu_now des_now cur_now
     cpu_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}' 2>/dev/null || echo "?")"

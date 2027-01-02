@@ -55,7 +55,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"netscope\"} * on (namespace, horizontalpodautoscaler) group_left () kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"})",
+          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"netscope\"} * on (namespace, horizontalpodautoscaler) group_left () max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"}))",
           "legendFormat": "desired replicas",
           "refId": "A",
           "range": true,
@@ -66,7 +66,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace=\"netscope\"} * on (namespace, horizontalpodautoscaler) group_left () kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"})",
+          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace=\"netscope\"} * on (namespace, horizontalpodautoscaler) group_left () max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"}))",
           "legendFormat": "max replicas (HPA limit)",
           "refId": "B",
           "range": true,
@@ -177,7 +177,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_current_replicas{namespace=\"netscope\"} * on (namespace, horizontalpodautoscaler) group_left () kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"})",
+          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_current_replicas{namespace=\"netscope\"} * on (namespace, horizontalpodautoscaler) group_left () max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"}))",
           "legendFormat": "current replicas",
           "refId": "A",
           "range": true,
@@ -385,7 +385,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_target_metric{namespace=\"netscope\", metric_name=\"cpu\", metric_target_type=\"utilization\"} * on (namespace, horizontalpodautoscaler) group_left () kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"})",
+          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_target_metric{namespace=\"netscope\", metric_name=\"cpu\", metric_target_type=\"utilization\"} * on (namespace, horizontalpodautoscaler) group_left () max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"}))",
           "legendFormat": "average utilisation",
           "refId": "A",
           "range": true,
@@ -396,7 +396,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_target_metric{namespace=\"netscope\", metric_name=\"cpu\", metric_target_type=\"utilization\"} * on (namespace, horizontalpodautoscaler) group_left () kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"})",
+          "expr": "max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_target_metric{namespace=\"netscope\", metric_name=\"cpu\", metric_target_type=\"utilization\"} * on (namespace, horizontalpodautoscaler) group_left () max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_info{namespace=\"netscope\", scaletargetref_kind=\"Deployment\", scaletargetref_name=\"netscope-web\"}))",
           "legendFormat": "HPA target",
           "refId": "B",
           "range": true,
