@@ -20,7 +20,7 @@ spec:
           type: Utilization
           averageUtilization: 50
 
-  # Faster than the Kubernetes defaults, so scaling is visible during a demo.
+  # Fast scale-up for responsiveness; conservative scale-down (5 min window, max 1 Pod/min).
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 0
@@ -29,8 +29,8 @@ spec:
           value: 4
           periodSeconds: 15
     scaleDown:
-      stabilizationWindowSeconds: 30
+      stabilizationWindowSeconds: 300
       policies:
-        - type: Percent
-          value: 100
-          periodSeconds: 15
+        - type: Pods
+          value: 1
+          periodSeconds: 60
