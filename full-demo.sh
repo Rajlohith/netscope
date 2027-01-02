@@ -15,8 +15,8 @@
 #   -h, --help            Show this help message
 #
 # Locust runs a single continuous LoadTestShape (load-testing/locust_demo_shape.py):
-#   10 -> 50 -> 100 -> 150 -> 200 (60s peak) -> 150 -> 100 -> 50 -> 0 (150s total).
-# Set NETSCOPE_SCALE_DOWN_WATCH_SECONDS (default: 390) to adjust post-load watch time.
+#   10 (30s) -> 50 -> 100 -> 150 -> 200 (45s peak) -> 150 -> 100 -> 50 -> 10 -> 0 (330s total).
+# Set NETSCOPE_SCALE_DOWN_WATCH_SECONDS (default: 360) to adjust post-load watch time.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,7 +33,7 @@ RUNTIME="${NETSCOPE_FULL_DEMO_RUNTIME:-$ROOT/.demo-runtime/full-demo}"
 source "$ROOT/monitoring/scripts/common.sh"
 
 # Configurable parameters (CLI flags override env vars)
-SCALE_DOWN_WATCH_SECONDS="${NETSCOPE_SCALE_DOWN_WATCH_SECONDS:-390}"
+SCALE_DOWN_WATCH_SECONDS="${NETSCOPE_SCALE_DOWN_WATCH_SECONDS:-360}"
 FORCE_BUILD_IMAGE="${NETSCOPE_BUILD_IMAGE:-0}"
 SKIP_MONITORING="${NETSCOPE_SKIP_MONITORING:-0}"
 GRAFANA_PORT="${GRAFANA_LOCAL_PORT:-3000}"
@@ -584,7 +584,7 @@ stage_locust_hpa() {
   HPA_PEAK_CPU_PCT=0
   HPA_REACHED_MAX="no"
 
-  echo "Running single continuous Locust process (150s ramp profile, max 200 users):"
+  echo "Running single continuous Locust process (330s gradual ramp profile, 45s peak at 200 users):"
   echo "  ${LOCUST_CMD[*]}"
   echo
 
@@ -599,12 +599,24 @@ stage_locust_hpa() {
   LOCUST_PID=$!
   LOCUST_STATUS="running"
 
+  local target_cpu
+  target_cpu="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.spec.metrics[0].resource.target.averageUtilization}' 2>/dev/null || echo "50")"
+  target_cpu="${target_cpu:-50}"
+
   local stopped_early=false
+  local prev_stage=""
+  local first_scale_up_time="n/a"
+  local max_reached_time="n/a"
+  local max_reached_epoch=0
+  local max_sustained_s=0
+  local in_max=false
   trap 'stopped_early=true; stop_locust' INT
 
-  printf '%-10s %-24s %-8s %-14s %-13s %-14s\n' "TIME" "STAGE" "USERS" "CPU / TARGET" "HPA DES/CUR" "WEB PODS READY"
+  printf '%-10s %-26s %-8s %-14s %-13s %-16s\n' "TIME" "STAGE" "USERS" "CPU / TARGET" "HPA DES/CUR" "WEB PODS READY"
   while [[ -n "$LOCUST_PID" ]] && kill -0 "$LOCUST_PID" 2>/dev/null; do
-    local stage_label="Starting..." user_count="0" cpu_pct cur_rep des_rep ready_pods
+    local now_ts now_epoch stage_label="Starting..." user_count="0" cpu_pct cur_rep des_rep ready_pods note=""
+    now_ts="$(date +%H:%M:%S)"
+    now_epoch="$(date +%s)"
     if [[ -r "$stage_file" ]]; then
       stage_label="$(jq -r '.stage // "Starting..."' "$stage_file" 2>/dev/null || echo "Starting...")"
     fi
@@ -615,8 +627,12 @@ stage_locust_hpa() {
     des_rep="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.desiredReplicas}' 2>/dev/null || echo "?")"
     cur_rep="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || echo "?")"
     ready_pods="$(kubectl get deploy "$SERVICE" -n "$NAMESPACE" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")"
-    printf '%-10s %-24s %-8s %-14s %-13s %-14s\n' \
-      "$(date +%H:%M:%S)" "$stage_label" "$user_count" "${cpu_pct}% / 50%" "${des_rep} / ${cur_rep}" "${ready_pods:-0}"
+    ready_pods="${ready_pods:-0}"
+
+    if [[ "$stage_label" != "$prev_stage" ]]; then
+      printf -- '--- [%s] Stage: %s ---\n' "$now_ts" "$stage_label"
+      prev_stage="$stage_label"
+    fi
 
     if [[ "$cpu_pct" =~ ^[0-9]+$ ]] && (( cpu_pct > HPA_PEAK_CPU_PCT )); then
       HPA_PEAK_CPU_PCT="$cpu_pct"
@@ -627,8 +643,35 @@ stage_locust_hpa() {
     if [[ "$cur_rep" =~ ^[0-9]+$ ]] && (( cur_rep > HPA_PEAK_REPLICAS )); then
       HPA_PEAK_REPLICAS="$cur_rep"
     fi
+
+    if [[ "$first_scale_up_time" == "n/a" && "$HPA_START_REPLICAS" =~ ^[0-9]+$ ]]; then
+      if ( [[ "$des_rep" =~ ^[0-9]+$ ]] && (( des_rep > HPA_START_REPLICAS )) ) || \
+         ( [[ "$cur_rep" =~ ^[0-9]+$ ]] && (( cur_rep > HPA_START_REPLICAS )) ); then
+        first_scale_up_time="$now_ts"
+      fi
+    fi
+
+    if [[ "$HPA_MAX_REPLICAS" =~ ^[0-9]+$ && "$cur_rep" =~ ^[0-9]+$ ]] && (( cur_rep >= HPA_MAX_REPLICAS )); then
+      if [[ "$max_reached_time" == "n/a" ]]; then
+        max_reached_time="$now_ts"
+      fi
+      if ! $in_max; then
+        in_max=true
+        max_reached_epoch="$now_epoch"
+        note=" [MAX REPLICAS]"
+      fi
+    elif $in_max; then
+      max_sustained_s=$(( max_sustained_s + now_epoch - max_reached_epoch ))
+      in_max=false
+    fi
+
+    printf '%-10s %-26s %-8s %-14s %-13s %-16s%s\n' \
+      "$now_ts" "$stage_label" "$user_count" "${cpu_pct}% / ${target_cpu}%" "${des_rep} / ${cur_rep}" "${ready_pods}" "$note"
     sleep 5
   done
+
+  local traffic_zero_time
+  traffic_zero_time="$(date +%H:%M:%S)"
 
   local locust_rc=0
   if [[ -n "$LOCUST_PID" ]]; then
@@ -642,7 +685,7 @@ stage_locust_hpa() {
     ok "Locust stopped safely."
   elif [[ "$locust_rc" -eq 0 ]]; then
     LOCUST_STATUS="completed"
-    ok "Locust run completed."
+    ok "Locust run completed (traffic reached 0 at $traffic_zero_time)."
   else
     LOCUST_STATUS="failed (exit $locust_rc)"
     warn "Locust exited with code $locust_rc."
@@ -656,32 +699,89 @@ stage_locust_hpa() {
 
   tail -n 12 "$locust_log" || true
   echo
-  echo "HPA summary: initial=$HPA_START_REPLICAS, peak=$HPA_PEAK_REPLICAS, max=${HPA_MAX_REPLICAS:-unknown}, peak CPU=${HPA_PEAK_CPU_PCT}%, reached max=${HPA_REACHED_MAX}"
+
+  local watch_steps=$(( (SCALE_DOWN_WATCH_SECONDS + 4) / 5 ))
+  local watch_mins=$(( (SCALE_DOWN_WATCH_SECONDS + 59) / 60 ))
+  local first_scale_down_time="n/a"
+  local one_replica_time="n/a"
+  local returned_to_one=false
+  local min_rep
+  min_rep="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.spec.minReplicas}' 2>/dev/null || echo "1")"
+  min_rep="${min_rep:-1}"
+
+  echo "Observing natural scale-down (up to ${watch_mins} min / ${SCALE_DOWN_WATCH_SECONDS}s; waiting for 120s stabilization + progressive 1 Pod/15s removal until $min_rep ready replica; Ctrl+C to finish early)..."
+  printf '%-10s %-26s %-8s %-14s %-13s %-16s\n' "TIME" "STAGE" "USERS" "CPU / TARGET" "HPA DES/CUR" "WEB PODS READY"
+  local stop_watch=false
+  trap 'stop_watch=true' INT
+  for _ in $(seq 1 "$watch_steps"); do
+    $stop_watch && break
+    local now_ts now_epoch cpu_now des_now cur_now ready_now note=""
+    now_ts="$(date +%H:%M:%S)"
+    now_epoch="$(date +%s)"
+    cpu_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}' 2>/dev/null || echo "?")"
+    des_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.desiredReplicas}' 2>/dev/null || echo "?")"
+    cur_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || echo "?")"
+    ready_now="$(kubectl get deploy "$SERVICE" -n "$NAMESPACE" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")"
+    ready_now="${ready_now:-0}"
+
+    if [[ "$cpu_now" =~ ^[0-9]+$ ]] && (( cpu_now > HPA_PEAK_CPU_PCT )); then
+      HPA_PEAK_CPU_PCT="$cpu_now"
+    fi
+    if $in_max && [[ "$cur_now" =~ ^[0-9]+$ && "$HPA_MAX_REPLICAS" =~ ^[0-9]+$ ]] && (( cur_now < HPA_MAX_REPLICAS )); then
+      max_sustained_s=$(( max_sustained_s + now_epoch - max_reached_epoch ))
+      in_max=false
+    fi
+    if [[ "$first_scale_down_time" == "n/a" && "$HPA_PEAK_REPLICAS" =~ ^[0-9]+$ ]]; then
+      if ( [[ "$des_now" =~ ^[0-9]+$ ]] && (( des_now < HPA_PEAK_REPLICAS )) ) || \
+         ( [[ "$cur_now" =~ ^[0-9]+$ ]] && (( cur_now < HPA_PEAK_REPLICAS )) ); then
+        first_scale_down_time="$now_ts"
+      fi
+    fi
+    if [[ "$des_now" =~ ^[0-9]+$ && "$cur_now" =~ ^[0-9]+$ && "$ready_now" =~ ^[0-9]+$ ]] && \
+       (( des_now == min_rep && cur_now == min_rep && ready_now == min_rep )); then
+      one_replica_time="$now_ts"
+      returned_to_one=true
+      note=" [RETURNED TO ${min_rep} REPLICA]"
+    fi
+
+    printf '%-10s %-26s %-8s %-14s %-13s %-16s%s\n' \
+      "$now_ts" "Scale-down watch" "0" "${cpu_now}% / ${target_cpu}%" "${des_now} / ${cur_now}" "${ready_now}" "$note"
+    if $returned_to_one; then
+      ok "Deployment returned naturally to $min_rep ready replica at $one_replica_time."
+      break
+    fi
+    sleep 5
+  done
+  trap 'on_signal INT 130' INT
+
+  if $in_max; then
+    max_sustained_s=$(( max_sustained_s + $(date +%s) - max_reached_epoch ))
+    in_max=false
+  fi
+
+  echo
+  echo "HPA summary:"
+  echo "  Initial replicas:        $HPA_START_REPLICAS"
+  echo "  First scale-up time:     $first_scale_up_time"
+  echo "  Peak replicas:           $HPA_PEAK_REPLICAS (max=${HPA_MAX_REPLICAS:-unknown}, reached max=$HPA_REACHED_MAX)"
+  echo "  Max replicas reached at: $max_reached_time (sustained ~${max_sustained_s}s)"
+  echo "  Peak CPU utilization:    ${HPA_PEAK_CPU_PCT}% (target=${target_cpu}%)"
+  echo "  Traffic zero time:       $traffic_zero_time"
+  echo "  First scale-down time:   $first_scale_down_time"
+  echo "  Returned to $min_rep replica:   $one_replica_time"
+
   if (( HPA_PEAK_REPLICAS > HPA_START_REPLICAS )); then
     ok "Scale-up occurred: replicas $HPA_START_REPLICAS -> peak $HPA_PEAK_REPLICAS (peak CPU: ${HPA_PEAK_CPU_PCT}%, reached max: $HPA_REACHED_MAX)."
   else
     warn "No scale-up occurred (initial=$HPA_START_REPLICAS, peak=$HPA_PEAK_REPLICAS, max=${HPA_MAX_REPLICAS:-unknown}, peak CPU=${HPA_PEAK_CPU_PCT}%, reached max=$HPA_REACHED_MAX)."
   fi
 
-  local watch_steps=$(( (SCALE_DOWN_WATCH_SECONDS + 4) / 5 ))
-  local watch_mins=$(( (SCALE_DOWN_WATCH_SECONDS + 59) / 60 ))
-  echo "Observing scale-down automatically (up to ${watch_mins} min / ${SCALE_DOWN_WATCH_SECONDS}s for 300s stabilization + gradual removal; Ctrl+C to finish early)..."
-  local stop_watch=false
-  trap 'stop_watch=true' INT
-  for _ in $(seq 1 "$watch_steps"); do
-    $stop_watch && break
-    local cpu_now des_now cur_now
-    cpu_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}' 2>/dev/null || echo "?")"
-    des_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.desiredReplicas}' 2>/dev/null || echo "?")"
-    cur_now="$(kubectl get hpa "$HPA" -n "$NAMESPACE" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || echo "?")"
-    printf '  [%s] CPU=%s%%  desired=%s  current=%s\n' "$(date +%H:%M:%S)" "$cpu_now" "$des_now" "$cur_now"
-    if [[ "$cur_now" =~ ^[0-9]+$ && "$des_now" =~ ^[0-9]+$ ]] && (( cur_now <= HPA_START_REPLICAS && des_now <= HPA_START_REPLICAS )); then
-      ok "Returned to baseline replica count ($cur_now)."
-      break
-    fi
-    sleep 5
-  done
-  trap 'on_signal INT 130' INT
+  if ! $returned_to_one; then
+    warn "Deployment did not return to $min_rep replica within ${SCALE_DOWN_WATCH_SECONDS}s (never forced down). Collecting read-only diagnostics:"
+    kubectl describe hpa "$HPA" -n "$NAMESPACE" || true
+    kubectl get pods -n "$NAMESPACE" -l app=netscope-web -o wide || true
+    kubectl top pods -n "$NAMESPACE" -l app=netscope-web || true
+  fi
 
   stop_watch_processes
 }

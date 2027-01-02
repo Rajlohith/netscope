@@ -20,7 +20,8 @@ spec:
           type: Utilization
           averageUtilization: 50
 
-  # Fast scale-up for responsiveness; conservative scale-down (5 min window, max 1 Pod/min).
+  # Fast scale-up for responsiveness; 2-minute stabilization before progressive scale-down
+  # (at most 1 Pod every 15 seconds) to avoid premature removal while draining excess replicas.
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 0
@@ -29,8 +30,8 @@ spec:
           value: 4
           periodSeconds: 15
     scaleDown:
-      stabilizationWindowSeconds: 300
+      stabilizationWindowSeconds: 120
       policies:
         - type: Pods
           value: 1
-          periodSeconds: 60
+          periodSeconds: 15
