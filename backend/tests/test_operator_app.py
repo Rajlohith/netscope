@@ -397,6 +397,296 @@ def test_should_auto_connect_minikube():
     )
 
 
+def test_validate_relative_evidence_and_capture_paths():
+    uid = str(uuid.uuid4())
+    rid = str(uuid.uuid4())
+    assert operator_app._validate_relative_evidence_path(f"{uid}/{rid}.png") == f"{uid}/{rid}.png"
+    assert operator_app._validate_relative_evidence_path(f"{uid}/{rid}.jpg") == f"{uid}/{rid}.jpg"
+
+    for bad in (
+        None,
+        "",
+        "../secret.png",
+        f"{uid}/../{rid}.png",
+        f"/{uid}/{rid}.png",
+        f"{uid}/{rid}.gif",
+        f"{uid}/{rid}.jpeg",
+        f"{uid}/nested/{rid}.png",
+        "not-a-uuid/also-bad.png",
+        f"{uid}/{rid}.png\x00.txt",
+    ):
+        with pytest.raises(ValueError):
+            operator_app._validate_relative_evidence_path(bad)
+
+    assert operator_app._validate_relative_capture_path(f"{uid}/{rid}.pcap") == f"{uid}/{rid}.pcap"
+    assert operator_app._validate_relative_capture_path(f"{uid}/{rid}.pcapng") == f"{uid}/{rid}.pcapng"
+    with pytest.raises(ValueError):
+        operator_app._validate_relative_capture_path(f"{uid}/../evil.pcap")
+
+
+def test_minikube_evidence_retrieval_preview_full_missing_corrupt_and_failures(app, auth_client, monkeypatch):
+    import json
+    import subprocess
+
+    raw_png = _png_bytes(size=(240, 160))
+    created = auth_client.post(
+        "/api/v1/upgrade-requests",
+        data={
+            "transaction_reference": "UTR-MK-001",
+            "evidence": (io.BytesIO(raw_png), "receipt.png", "image/png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert created.status_code == 201
+    req_id = created.get_json()["request"]["id"]
+
+    backend = operator_app.OperatorBackend(app, source_label="minikube")
+    assert backend.is_minikube is True
+    snap = next(r for r in backend.list_requests("pending") if r.id == req_id)
+    assert snap.evidence_path is None  # Minikube mode does not rely on host path
+    assert snap.evidence_relative_path is not None
+
+    ready_pods_json = json.dumps(
+        {
+            "items": [
+                {
+                    "metadata": {"name": "netscope-web-term", "deletionTimestamp": "2027-01-01T00:00:00Z"},
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "containerStatuses": [{"name": "web", "ready": True}],
+                    },
+                },
+                {
+                    "metadata": {"name": "netscope-web-ok"},
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "containerStatuses": [{"name": "web", "ready": True}],
+                    },
+                },
+            ]
+        }
+    )
+
+    monkeypatch.setattr(operator_app.shutil, "which", lambda _cmd: "/usr/bin/kubectl")
+
+    def make_fake_run(exec_rc=0, exec_stdout=b"", exec_stderr=b"", pods_stdout=ready_pods_json, pods_rc=0):
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["kubectl", "get", "pods"]:
+                return subprocess.CompletedProcess(argv, pods_rc, stdout=pods_stdout, stderr="boom" if pods_rc else "")
+            if argv[:3] == ["kubectl", "exec", "-i"]:
+                assert "netscope-web-ok" in argv
+                return subprocess.CompletedProcess(argv, exec_rc, stdout=exec_stdout, stderr=exec_stderr)
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        return fake_run
+
+    # Valid PNG preview & full size
+    monkeypatch.setattr(subprocess, "run", make_fake_run(0, raw_png))
+    thumb, err = backend.load_evidence_for_request(snap, max_size=(80, 80))
+    assert err is None and thumb is not None and thumb.width <= 80 and thumb.height <= 80
+    full, err = backend.load_evidence_for_request(snap)
+    assert err is None and full is not None and full.size == (240, 160)
+
+    # Missing file inside cluster storage (rc=44)
+    monkeypatch.setattr(subprocess, "run", make_fake_run(44))
+    img, err = backend.load_evidence_for_request(snap)
+    assert img is None and "missing" in err.lower()
+
+    # Corrupt bytes returned from cluster
+    monkeypatch.setattr(subprocess, "run", make_fake_run(0, b"not-an-image"))
+    img, err = backend.load_evidence_for_request(snap)
+    assert img is None and "valid" in err.lower()
+
+    # kubectl exec failure
+    monkeypatch.setattr(subprocess, "run", make_fake_run(1, b"", b"exec denied"))
+    img, err = backend.load_evidence_for_request(snap)
+    assert img is None and "exec denied" in err
+
+    # No Ready netscope-web Pod
+    monkeypatch.setattr(subprocess, "run", make_fake_run(pods_stdout=json.dumps({"items": []})))
+    img, err = backend.load_evidence_for_request(snap)
+    assert img is None and "no ready" in err.lower()
+
+    # Path traversal rejected before invoking kubectl
+    bad_snap = operator_app.RequestSnapshot(**{**snap.__dict__, "evidence_relative_path": "../etc/passwd"})
+    img, err = backend.load_evidence_for_request(bad_snap)
+    assert img is None and "invalid" in err.lower()
+
+
+def test_minikube_delete_user_cleans_cluster_and_reports_errors(app, auth_client, pcap_bytes, monkeypatch):
+    import json
+    import subprocess
+
+    upload(auth_client, pcap_bytes, "mk.pcap")
+    auth_client.post(
+        "/api/v1/upgrade-requests",
+        data={
+            "transaction_reference": "UTR-MK-DEL",
+            "evidence": (io.BytesIO(_png_bytes()), "del.png", "image/png"),
+        },
+        content_type="multipart/form-data",
+    )
+    alice = db.session.execute(db.select(User).filter_by(email="alice@example.com")).scalar_one()
+    alice_id = str(alice.id)
+    host_ev_dir = Path(app.config["EVIDENCE_FOLDER"]) / alice_id
+    assert host_ev_dir.exists()
+
+    backend = operator_app.OperatorBackend(app, source_label="minikube")
+    monkeypatch.setattr(operator_app.shutil, "which", lambda _cmd: "/usr/bin/kubectl")
+    captured = {}
+
+    def fake_ok_run(argv, **kwargs):
+        if argv[:3] == ["kubectl", "get", "pods"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "netscope-web-ok"},
+                                "status": {
+                                    "phase": "Running",
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "containerStatuses": [{"name": "web", "ready": True}],
+                                },
+                            }
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+        if argv[:3] == ["kubectl", "exec", "-i"]:
+            captured["payload"] = json.loads(kwargs["input"].decode("utf-8"))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {"deleted_capture_files": 1, "deleted_evidence_files": 1, "errors": []}
+                ).encode("utf-8"),
+                stderr=b"",
+            )
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", fake_ok_run)
+    res = backend.delete_user_safely(alice_id, "alice@example.com")
+    assert res.deleted_capture_files == 1
+    assert res.deleted_evidence_files == 1
+    assert res.cleanup_errors == []
+    assert captured["payload"]["user_id"] == alice_id
+    assert len(captured["payload"]["evidence_paths"]) == 1
+    # Host-local directory must NOT have been touched in Minikube mode.
+    assert host_ev_dir.exists()
+
+    # Now verify failure raises UserDeletionCleanupError instead of claiming success.
+    bob = auth_client
+    assert register(bob, "bob@example.com").status_code == 201
+    bob_user = db.session.execute(db.select(User).filter_by(email="bob@example.com")).scalar_one()
+    monkeypatch.setattr(
+        operator_app,
+        "_find_ready_web_pod",
+        lambda namespace="netscope": (None, "No Ready netscope-web Pod"),
+    )
+    with pytest.raises(operator_app.UserDeletionCleanupError, match="No Ready netscope-web Pod"):
+        backend.delete_user_safely(str(bob_user.id), "bob@example.com")
+
+
+def test_embedded_cluster_scripts_execute_safely(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    uid = str(uuid.uuid4())
+    rid = str(uuid.uuid4())
+    cid = str(uuid.uuid4())
+    ev_root = tmp_path / "evidence"
+    up_root = tmp_path / "uploads"
+    (ev_root / uid).mkdir(parents=True)
+    (up_root / uid).mkdir(parents=True)
+    raw = _png_bytes()
+    (ev_root / uid / f"{rid}.png").write_bytes(raw)
+    (up_root / uid / f"{cid}.pcap").write_bytes(b"pcap")
+
+    env = {
+        **os.environ,
+        "NETSCOPE_EVIDENCE_FOLDER": str(ev_root),
+        "NETSCOPE_UPLOAD_FOLDER": str(up_root),
+    }
+
+    # Read valid evidence
+    r = subprocess.run(
+        [sys.executable, "-c", operator_app._CLUSTER_READ_EVIDENCE_CODE],
+        input=json.dumps({"relative_path": f"{uid}/{rid}.png", "max_bytes": 1024 * 1024}).encode(),
+        capture_output=True,
+        env=env,
+    )
+    assert r.returncode == 0 and r.stdout == raw
+
+    # Missing file -> rc=44
+    r_miss = subprocess.run(
+        [sys.executable, "-c", operator_app._CLUSTER_READ_EVIDENCE_CODE],
+        input=json.dumps({"relative_path": f"{uid}/{uuid.uuid4()}.png", "max_bytes": 1024 * 1024}).encode(),
+        capture_output=True,
+        env=env,
+    )
+    assert r_miss.returncode == operator_app._CLUSTER_EVIDENCE_MISSING_RC
+
+    # Delete user files leaves sibling user intact
+    other_uid = str(uuid.uuid4())
+    (ev_root / other_uid).mkdir(parents=True)
+    sibling = ev_root / other_uid / f"{uuid.uuid4()}.png"
+    sibling.write_bytes(raw)
+
+    r_del = subprocess.run(
+        [sys.executable, "-c", operator_app._CLUSTER_DELETE_USER_FILES_CODE],
+        input=json.dumps(
+            {
+                "user_id": uid,
+                "capture_paths": [f"{uid}/{cid}.pcap"],
+                "evidence_paths": [f"{uid}/{rid}.png"],
+            }
+        ).encode(),
+        capture_output=True,
+        env=env,
+    )
+    assert r_del.returncode == 0
+    out = json.loads(r_del.stdout.decode())
+    assert out == {"deleted_capture_files": 1, "deleted_evidence_files": 1, "errors": []}
+    assert not (ev_root / uid).exists()
+    assert not (up_root / uid).exists()
+    assert sibling.exists()
+
+
+def test_evidence_storage_config_alignment():
+    storage_text = (REPO_ROOT / "k8s" / "storage.yaml").read_text()
+    configmap_text = (REPO_ROOT / "k8s" / "configmap.yaml").read_text()
+    web_text = (REPO_ROOT / "k8s" / "web.yaml").read_text()
+    worker_text = (REPO_ROOT / "k8s" / "worker.yaml").read_text()
+    worker_mgr_text = (REPO_ROOT / "backend" / "app" / "services" / "k8s_worker_manager.py").read_text()
+    compose_text = (REPO_ROOT / "compose.yaml").read_text()
+
+    assert "name: evidence-pvc" in storage_text
+    assert 'NETSCOPE_EVIDENCE_FOLDER: "/data/payment_evidence"' in configmap_text
+    assert "NETSCOPE_PRO_UPI_ID:" in configmap_text
+    assert "NETSCOPE_PRO_PRICE_LABEL:" in configmap_text
+    assert "NETSCOPE_PRO_PAYMENT_INSTRUCTIONS:" in configmap_text
+    assert "claimName: evidence-pvc" in web_text
+    assert "mountPath: /data/payment_evidence" in web_text
+
+    # Payment evidence must NEVER be mounted into shared or per-user worker Pods.
+    assert "evidence-pvc" not in worker_text
+    assert "payment_evidence" not in worker_text
+    assert "evidence-pvc" not in worker_mgr_text
+    assert "payment_evidence" not in worker_mgr_text
+
+    # Docker Compose parity on web only.
+    assert "NETSCOPE_EVIDENCE_FOLDER: /data/payment_evidence" in compose_text
+    assert "evidence:/data/payment_evidence" in compose_text
+    assert "evidence:" in compose_text.split("volumes:", 2)[-1]
+
+
 @pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="No X11 DISPLAY available")
 def test_operator_tkinter_window_constructs(app):
     import tkinter as tk

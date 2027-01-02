@@ -94,6 +94,8 @@ spec:
           volumeMounts:
             - name: uploads
               mountPath: /data/uploads
+            - name: payment-evidence
+              mountPath: /data/payment_evidence
           startupProbe:
             httpGet:
               path: /api/v1/health
@@ -121,3 +123,6 @@ spec:
         - name: uploads
           persistentVolumeClaim:
             claimName: uploads-pvc
+        - name: payment-evidence
+          persistentVolumeClaim:
+            claimName: evidence-pvc

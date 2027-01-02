@@ -42,11 +42,14 @@ services:
     image: netscope:local
     env_file:
       - .env
+    environment:
+      NETSCOPE_EVIDENCE_FOLDER: /data/payment_evidence
     command: ["gunicorn", "--bind", "0.0.0.0:8000", "wsgi:app"]
     ports:
       - "8000:8000"
     volumes:
       - uploads:/data/uploads
+      - evidence:/data/payment_evidence
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -72,3 +75,4 @@ services:
 volumes:
   postgres_data:
   uploads:
+  evidence:

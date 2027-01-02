@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import atexit
 import base64
+import io
+import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -113,6 +116,7 @@ class RequestSnapshot:
     evidence_path: str | None
     evidence_filename: str | None
     evidence_size_bytes: int | None
+    evidence_relative_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -346,6 +350,254 @@ class _MinikubePostgresBridge:
                 pass
 
 
+_REL_EVIDENCE_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"\.(png|jpg)$"
+)
+_REL_CAPTURE_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"\.(pcap|pcapng)$"
+)
+_CLUSTER_EVIDENCE_MISSING_RC = 44
+_CLUSTER_MAX_EVIDENCE_BYTES = 10 * 1024 * 1024  # defensive cap beyond 5 MB upload limit
+
+
+def _validate_relative_evidence_path(relative_path: str | None) -> str:
+    """Strictly validate ``<owner_uuid>/<request_uuid>.<png|jpg>`` to block traversal."""
+    if not relative_path or not isinstance(relative_path, str):
+        raise ValueError("Payment evidence path is missing or invalid.")
+    cleaned = relative_path.strip()
+    if not _REL_EVIDENCE_RE.match(cleaned):
+        raise ValueError("Payment evidence path has an invalid format.")
+    return cleaned
+
+
+def _validate_relative_capture_path(relative_path: str | None) -> str:
+    """Strictly validate ``<owner_uuid>/<capture_uuid>.<pcap|pcapng>``."""
+    if not relative_path or not isinstance(relative_path, str):
+        raise ValueError("Capture storage path is missing or invalid.")
+    cleaned = relative_path.strip()
+    if not _REL_CAPTURE_RE.match(cleaned):
+        raise ValueError("Capture storage path has an invalid format.")
+    return cleaned
+
+
+def _find_ready_web_pod(namespace: str = "netscope") -> tuple[str | None, str | None]:
+    """Return ``(pod_name, error)`` for a Ready, non-terminating ``netscope-web`` Pod."""
+    if not shutil.which("kubectl"):
+        return None, "kubectl is not available on PATH."
+    try:
+        proc = subprocess.run(
+            ["kubectl", "get", "pods", "-n", namespace, "-l", "app=netscope-web", "-o", "json"],
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"Failed to query netscope-web Pods: {exc}"
+    if proc.returncode != 0:
+        return None, f"kubectl get pods failed: {proc.stderr.strip() or 'unknown error'}"
+    try:
+        items = json.loads(proc.stdout or "{}").get("items") or []
+    except ValueError:
+        return None, "Could not parse Kubernetes Pod list JSON."
+
+    candidates: list[str] = []
+    for pod in items:
+        meta = pod.get("metadata") or {}
+        status = pod.get("status") or {}
+        if meta.get("deletionTimestamp"):
+            continue
+        if status.get("phase") != "Running":
+            continue
+        conditions = status.get("conditions") or []
+        ready_cond = any(
+            c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
+        )
+        cstatuses = status.get("containerStatuses") or []
+        all_ready = bool(cstatuses) and all(c.get("ready") is True for c in cstatuses)
+        name = meta.get("name")
+        if ready_cond and all_ready and name:
+            candidates.append(str(name))
+    if not candidates:
+        return None, f"No Ready netscope-web Pod found in namespace '{namespace}'."
+    candidates.sort()
+    return candidates[0], None
+
+
+_CLUSTER_READ_EVIDENCE_CODE = (
+    "import json, os, sys\n"
+    "from pathlib import Path\n"
+    "payload = json.load(sys.stdin)\n"
+    "rel = payload['relative_path']\n"
+    "max_bytes = int(payload['max_bytes'])\n"
+    "root = Path(os.environ.get('NETSCOPE_EVIDENCE_FOLDER', '/data/payment_evidence')).resolve()\n"
+    "target = (root / rel).resolve()\n"
+    "if not target.is_relative_to(root) or target.is_symlink():\n"
+    "    sys.stderr.write('Invalid evidence path')\n"
+    "    sys.exit(2)\n"
+    "if not target.is_file():\n"
+    "    sys.exit(44)\n"
+    "size = target.stat().st_size\n"
+    "if size > max_bytes:\n"
+    "    sys.stderr.write('Evidence file exceeds read limit')\n"
+    "    sys.exit(3)\n"
+    "sys.stdout.buffer.write(target.read_bytes())\n"
+)
+
+_CLUSTER_DELETE_USER_FILES_CODE = (
+    "import json, os, shutil, sys\n"
+    "from pathlib import Path\n"
+    "payload = json.load(sys.stdin)\n"
+    "uid = payload['user_id']\n"
+    "cap_rels = payload.get('capture_paths', [])\n"
+    "ev_rels = payload.get('evidence_paths', [])\n"
+    "upload_root = Path(os.environ.get('NETSCOPE_UPLOAD_FOLDER', '/data/uploads')).resolve()\n"
+    "ev_root = Path(os.environ.get('NETSCOPE_EVIDENCE_FOLDER', '/data/payment_evidence')).resolve()\n"
+    "out = {'deleted_capture_files': 0, 'deleted_evidence_files': 0, 'errors': []}\n"
+    "for rel in cap_rels:\n"
+    "    try:\n"
+    "        p = (upload_root / rel).resolve()\n"
+    "        if not p.is_relative_to(upload_root) or p.parent.name != uid:\n"
+    "            out['errors'].append(f'refused capture path: {rel}')\n"
+    "        elif p.exists() or p.is_symlink():\n"
+    "            p.unlink()\n"
+    "            out['deleted_capture_files'] += 1\n"
+    "    except OSError as exc:\n"
+    "        out['errors'].append(f'capture {rel}: {exc}')\n"
+    "for rel in ev_rels:\n"
+    "    try:\n"
+    "        p = (ev_root / rel).resolve()\n"
+    "        if not p.is_relative_to(ev_root) or p.parent.name != uid:\n"
+    "            out['errors'].append(f'refused evidence path: {rel}')\n"
+    "        elif p.exists() or p.is_symlink():\n"
+    "            p.unlink()\n"
+    "            out['deleted_evidence_files'] += 1\n"
+    "    except OSError as exc:\n"
+    "        out['errors'].append(f'evidence {rel}: {exc}')\n"
+    "for root in (upload_root, ev_root):\n"
+    "    try:\n"
+    "        udir = (root / uid).resolve()\n"
+    "        if udir.exists() and udir.parent == root and udir.name == uid:\n"
+    "            shutil.rmtree(udir)\n"
+    "    except OSError as exc:\n"
+    "        out['errors'].append(f'dir {uid}: {exc}')\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def _fetch_cluster_evidence_bytes(
+    relative_path: str | None, *, namespace: str = "netscope"
+) -> tuple[bytes | None, str | None]:
+    """Read validated payment evidence bytes from a Ready ``netscope-web`` Pod."""
+    try:
+        rel = _validate_relative_evidence_path(relative_path)
+    except ValueError as exc:
+        return None, str(exc)
+
+    pod_name, err = _find_ready_web_pod(namespace=namespace)
+    if err or not pod_name:
+        return None, err or "No Ready netscope-web Pod available."
+
+    payload = json.dumps({"relative_path": rel, "max_bytes": _CLUSTER_MAX_EVIDENCE_BYTES}).encode("utf-8")
+    try:
+        proc = subprocess.run(
+            [
+                "kubectl",
+                "exec",
+                "-i",
+                "-n",
+                namespace,
+                pod_name,
+                "-c",
+                "web",
+                "--",
+                "python",
+                "-c",
+                _CLUSTER_READ_EVIDENCE_CODE,
+            ],
+            input=payload,
+            capture_output=True,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"Failed to retrieve evidence from cluster: {exc}"
+
+    if proc.returncode == _CLUSTER_EVIDENCE_MISSING_RC:
+        return None, "Evidence file is missing in cluster persistent storage."
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        return None, f"Failed to retrieve evidence from Pod '{pod_name}': {detail or 'command failed'}"
+    if not proc.stdout:
+        return None, "Retrieved evidence file is empty."
+    return proc.stdout, None
+
+
+def _delete_cluster_user_files(
+    user_id: str,
+    capture_rel_paths: list[str],
+    evidence_rel_paths: list[str],
+    *,
+    namespace: str = "netscope",
+) -> tuple[int, int, list[str]]:
+    """Safely delete validated user-owned files from cluster persistent volumes."""
+    import uuid
+
+    uid = str(uuid.UUID(str(user_id)))
+    validated_caps = [_validate_relative_capture_path(p) for p in capture_rel_paths if p]
+    validated_evs = [_validate_relative_evidence_path(p) for p in evidence_rel_paths if p]
+
+    pod_name, err = _find_ready_web_pod(namespace=namespace)
+    if err or not pod_name:
+        return 0, 0, [f"Cluster file cleanup could not run: {err or 'no Ready netscope-web Pod'}"]
+
+    payload = json.dumps(
+        {
+            "user_id": uid,
+            "capture_paths": validated_caps,
+            "evidence_paths": validated_evs,
+        }
+    ).encode("utf-8")
+    try:
+        proc = subprocess.run(
+            [
+                "kubectl",
+                "exec",
+                "-i",
+                "-n",
+                namespace,
+                pod_name,
+                "-c",
+                "web",
+                "--",
+                "python",
+                "-c",
+                _CLUSTER_DELETE_USER_FILES_CODE,
+            ],
+            input=payload,
+            capture_output=True,
+            timeout=20.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 0, 0, [f"Cluster file cleanup failed: {exc}"]
+
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        return 0, 0, [f"Cluster file cleanup failed in Pod '{pod_name}': {detail or 'command failed'}"]
+
+    try:
+        res = json.loads(proc.stdout.decode("utf-8"))
+        return (
+            int(res.get("deleted_capture_files", 0)),
+            int(res.get("deleted_evidence_files", 0)),
+            list(res.get("errors", [])),
+        )
+    except (ValueError, UnicodeDecodeError) as exc:
+        return 0, 0, [f"Cluster file cleanup returned invalid output: {exc}"]
+
+
 class OperatorBackend:
     """Thin adapter around the existing Flask app context, models, and services."""
 
@@ -358,9 +610,27 @@ class OperatorBackend:
         self._source_label = source_label
 
     @property
+    def is_minikube(self) -> bool:
+        return self._source_label == "minikube"
+
+    @property
     def db_target(self) -> str:
         target = _safe_db_target(self.app.config.get("SQLALCHEMY_DATABASE_URI"))
         return f"{self._source_label} · {target}" if self._source_label else target
+
+    def load_evidence_for_request(
+        self, snap: RequestSnapshot, *, max_size: tuple[int, int] | None = None
+    ) -> tuple[Image.Image | None, str | None]:
+        """Load payment evidence either from Minikube persistent storage or local disk."""
+        if not snap.has_evidence:
+            return None, "No payment screenshot attached."
+        if self.is_minikube:
+            rel = snap.evidence_relative_path
+            raw, err = _fetch_cluster_evidence_bytes(rel)
+            if err or raw is None:
+                return None, err or "Unable to retrieve payment evidence from cluster."
+            return load_evidence_image_bytes(raw, max_size=max_size)
+        return load_evidence_image(snap.evidence_path, max_size=max_size)
 
     def _to_snapshot(self, req) -> RequestSnapshot:
         from app.services import evidence_storage
@@ -368,7 +638,7 @@ class OperatorBackend:
         owner_email = req.owner.email if req.owner is not None else str(req.owner_id)
         current_plan = req.owner.plan.value if req.owner is not None else "unknown"
         resolved_path: str | None = None
-        if req.evidence_path:
+        if req.evidence_path and not self.is_minikube:
             try:
                 resolved_path = str(evidence_storage.resolve_evidence_path(req.evidence_path))
             except ValueError:
@@ -387,6 +657,7 @@ class OperatorBackend:
             evidence_path=resolved_path,
             evidence_filename=req.evidence_filename,
             evidence_size_bytes=req.evidence_size_bytes,
+            evidence_relative_path=req.evidence_path,
         )
 
     def _to_user_snapshot(self, user) -> UserSnapshot:
@@ -655,14 +926,19 @@ class OperatorBackend:
                 ).all()
 
                 # Validate every referenced file path BEFORE modifying the database.
+                capture_rel_paths = [rel for _cid, rel in captures if rel]
+                evidence_rel_paths = [rel for _rid, rel in upgrade_reqs if rel]
                 capture_files: list[Path] = []
-                for _cid, rel_path in captures:
-                    if rel_path:
-                        capture_files.append(capture_storage.resolve_storage_path(rel_path))
-
                 evidence_files: list[Path] = []
-                for _rid, rel_path in upgrade_reqs:
-                    if rel_path:
+                if self.is_minikube:
+                    for rel_path in capture_rel_paths:
+                        _validate_relative_capture_path(rel_path)
+                    for rel_path in evidence_rel_paths:
+                        _validate_relative_evidence_path(rel_path)
+                else:
+                    for rel_path in capture_rel_paths:
+                        capture_files.append(capture_storage.resolve_storage_path(rel_path))
+                    for rel_path in evidence_rel_paths:
                         evidence_files.append(evidence_storage.resolve_evidence_path(rel_path))
 
                 # Delete explicitly in child-safe order within a single transaction.
@@ -680,30 +956,38 @@ class OperatorBackend:
                 deleted_capture_files = 0
                 deleted_evidence_files = 0
 
-                for path in capture_files:
-                    try:
-                        if path.exists():
-                            path.unlink()
-                            deleted_capture_files += 1
-                    except OSError as exc:
-                        cleanup_errors.append(f"capture file {path.name}: {exc}")
+                if self.is_minikube:
+                    deleted_capture_files, deleted_evidence_files, cluster_errors = (
+                        _delete_cluster_user_files(
+                            str(uid), capture_rel_paths, evidence_rel_paths
+                        )
+                    )
+                    cleanup_errors.extend(cluster_errors)
+                else:
+                    for path in capture_files:
+                        try:
+                            if path.exists():
+                                path.unlink()
+                                deleted_capture_files += 1
+                        except OSError as exc:
+                            cleanup_errors.append(f"capture file {path.name}: {exc}")
 
-                for path in evidence_files:
-                    try:
-                        if path.exists():
-                            path.unlink()
-                            deleted_evidence_files += 1
-                    except OSError as exc:
-                        cleanup_errors.append(f"evidence file {path.name}: {exc}")
+                    for path in evidence_files:
+                        try:
+                            if path.exists():
+                                path.unlink()
+                                deleted_evidence_files += 1
+                        except OSError as exc:
+                            cleanup_errors.append(f"evidence file {path.name}: {exc}")
 
-                for root_fn in (capture_storage.upload_root, evidence_storage.evidence_root):
-                    try:
-                        root = root_fn().resolve()
-                        user_dir = (root / str(uid)).resolve()
-                        if user_dir.exists() and user_dir.parent == root and user_dir.name == str(uid):
-                            shutil.rmtree(user_dir)
-                    except OSError as exc:
-                        cleanup_errors.append(f"directory {uid}: {exc}")
+                    for root_fn in (capture_storage.upload_root, evidence_storage.evidence_root):
+                        try:
+                            root = root_fn().resolve()
+                            user_dir = (root / str(uid)).resolve()
+                            if user_dir.exists() and user_dir.parent == root and user_dir.name == str(uid):
+                                shutil.rmtree(user_dir)
+                        except OSError as exc:
+                            cleanup_errors.append(f"directory {uid}: {exc}")
 
                 # Safe best-effort removal of the user's dedicated K8s worker Pod (0 active jobs verified).
                 from app.services import k8s_worker_manager
@@ -783,6 +1067,23 @@ class OperatorBackend:
                 db.session.remove()
 
 
+def load_evidence_image_bytes(
+    raw: bytes | None, *, max_size: tuple[int, int] | None = None
+) -> tuple[Image.Image | None, str | None]:
+    """Safely decode raw payment screenshot bytes via Pillow."""
+    if not raw:
+        return None, "Evidence file is empty or missing."
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img.load()
+            copy = img.convert("RGB") if img.mode not in ("RGB", "RGBA") else img.copy()
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+        return None, "Evidence file is not a valid or readable image."
+    if max_size is not None:
+        copy.thumbnail(max_size, Image.Resampling.LANCZOS)
+    return copy, None
+
+
 def load_evidence_image(
     path_str: str | None, *, max_size: tuple[int, int] | None = None
 ) -> tuple[Image.Image | None, str | None]:
@@ -793,14 +1094,9 @@ def load_evidence_image(
     if not path.is_file():
         return None, "Evidence file is missing on disk."
     try:
-        with Image.open(path) as img:
-            img.load()
-            copy = img.convert("RGB") if img.mode not in ("RGB", "RGBA") else img.copy()
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
-        return None, "Evidence file is not a valid or readable image."
-    if max_size is not None:
-        copy.thumbnail(max_size, Image.Resampling.LANCZOS)
-    return copy, None
+        return load_evidence_image_bytes(path.read_bytes(), max_size=max_size)
+    except OSError:
+        return None, "Evidence file is missing or unreadable on disk."
 
 
 class _RejectReasonDialog(tk.Toplevel):
@@ -1605,7 +1901,35 @@ class OperatorApp:
         info = f"{snap.evidence_filename or 'screenshot'} ({_format_bytes(snap.evidence_size_bytes)})"
         self._detail_vars["evidence_info"].set(info)
 
-        img, err = load_evidence_image(snap.evidence_path, max_size=self._PREVIEW_SIZE)
+        if self.backend.is_minikube:
+            req_id = snap.id
+            self._preview_photo = None
+            self._preview_label.configure(image="", text="Loading screenshot from cluster…")
+
+            def _fetch():
+                return self.backend.load_evidence_for_request(snap, max_size=self._PREVIEW_SIZE)
+
+            def _apply_preview(result) -> None:
+                if self._selected_id != req_id:
+                    return
+                img, err = result
+                if err or img is None:
+                    self._preview_photo = None
+                    self._preview_label.configure(
+                        image="", text=err or "Unable to preview screenshot."
+                    )
+                    return
+                self._preview_photo = ImageTk.PhotoImage(img)
+                self._preview_label.configure(image=self._preview_photo, text="")
+
+            def _worker() -> None:
+                res = _fetch()
+                self.root.after(0, lambda r=res: _apply_preview(r))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
+        img, err = self.backend.load_evidence_for_request(snap, max_size=self._PREVIEW_SIZE)
         if err or img is None:
             self._preview_photo = None
             self._preview_label.configure(image="", text=err or "Unable to preview screenshot.")
@@ -1633,7 +1957,24 @@ class OperatorApp:
         snap = self._requests.get(self._selected_id) if self._selected_id else None
         if snap is None or not snap.has_evidence:
             return
-        img, err = load_evidence_image(snap.evidence_path)
+        if self.backend.is_minikube:
+            def _after(result) -> None:
+                img, err = result
+                if err or img is None:
+                    messagebox.showwarning(
+                        "Evidence unavailable", err or "Cannot open image.", parent=self.root
+                    )
+                    return
+                _EvidenceViewer(self.root, snap, img)
+
+            self._run_async(
+                "Loading full screenshot from cluster…",
+                lambda: self.backend.load_evidence_for_request(snap),
+                _after,
+            )
+            return
+
+        img, err = self.backend.load_evidence_for_request(snap)
         if err or img is None:
             messagebox.showwarning("Evidence unavailable", err or "Cannot open image.", parent=self.root)
             return
