@@ -56,6 +56,8 @@ HPA_REACHED_MAX="n/a"
 CLEANED=false
 INTERRUPTED=false
 FINAL_LINKS_PRINTED=false
+OPENED_APP_URL=false
+OPENED_GRAFANA_URL=false
 
 # ----------------------------------------------------------------- CLI parsing
 
@@ -219,9 +221,27 @@ stop_locust() {
   fi
 }
 
+open_demo_url() {
+  local label="$1" url="$2"
+  if ! command -v xdg-open >/dev/null 2>&1; then
+    return 1
+  fi
+  if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+    return 1
+  fi
+  if xdg-open "$url" >/dev/null 2>&1 </dev/null; then
+    ok "Opened $label in default browser: $url"
+    return 0
+  else
+    warn "Could not open $label automatically with xdg-open; open it manually: $url"
+    return 1
+  fi
+}
+
 print_demo_links() {
   local show_manual_hint="${1:-true}"
   local home_url dash_url app_up=false grafana_up=false
+  local opened_any=false
 
   if [[ -z "$APP_URL" ]]; then
     resolve_app_url || true
@@ -266,9 +286,24 @@ EOT
   fi
   echo
   echo "========================================"
+
   if [[ "$show_manual_hint" == "true" ]]; then
     echo
-    echo "Open these links manually in your browser."
+    if $app_up && [[ "$OPENED_APP_URL" == "false" ]]; then
+      if open_demo_url "NetScope" "$APP_URL"; then
+        OPENED_APP_URL=true
+        opened_any=true
+      fi
+    fi
+    if $grafana_up && [[ "$OPENED_GRAFANA_URL" == "false" ]]; then
+      if open_demo_url "Grafana dashboard" "$dash_url"; then
+        OPENED_GRAFANA_URL=true
+        opened_any=true
+      fi
+    fi
+    if ! $opened_any; then
+      echo "Open these links manually in your browser."
+    fi
     echo "Use two separate browser sessions for the Free and Pro accounts."
   fi
   echo
