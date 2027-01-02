@@ -17,6 +17,8 @@ const error = ref('')
 const submitting = ref(false)
 
 const expired = computed(() => route.query.reason === 'expired')
+const signedOutOtherTab = computed(() => route.query.reason === 'signed_out')
+const sessionChanged = computed(() => route.query.reason === 'session_changed')
 const registerTarget = computed(() => ({
   name: 'register',
   query: safeNext(route.query.next) ? { next: route.query.next } : {},
@@ -42,7 +44,14 @@ async function submit() {
   <div>
     <h1 class="mb-4 text-xl font-semibold text-slate-900">Sign in</h1>
 
-    <AlertBanner v-if="expired && !error" kind="info" class="mb-4">
+    <AlertBanner v-if="sessionChanged && !error" kind="warning" class="mb-4" data-testid="session-changed-banner">
+      {{ auth.sessionNotice || 'Your session changed to a different account in another tab. This tab was cleared so your actions are not submitted under the wrong account.' }}
+      Please sign in again, or reload the page to continue with the active session.
+    </AlertBanner>
+    <AlertBanner v-else-if="signedOutOtherTab && !error" kind="info" class="mb-4" data-testid="signed-out-banner">
+      {{ auth.sessionNotice || 'You were signed out in another tab. Please sign in again.' }}
+    </AlertBanner>
+    <AlertBanner v-else-if="expired && !error" kind="info" class="mb-4">
       Your session has expired. Please sign in again.
     </AlertBanner>
     <AlertBanner v-if="error" kind="error" class="mb-4">{{ error }}</AlertBanner>

@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { upgradeRequestsApi } from '@/api/upgradeRequests'
 import AlertBanner from '@/components/common/AlertBanner.vue'
 import AppCard from '@/components/common/AppCard.vue'
 import { useAuthStore } from '@/stores/auth'
+import { saveBlob } from '@/utils/download'
 import { bytes, dateTime } from '@/utils/format'
 
 const auth = useAuthStore()
@@ -13,6 +14,8 @@ const loading = ref(false)
 const loadError = ref('')
 const requests = ref([])
 const paymentInfo = ref(null)
+const qrObjectUrl = ref('')
+const evidenceObjectUrls = ref({})
 
 const utr = ref('')
 const evidenceFile = ref(null)
@@ -38,6 +41,64 @@ const STATUS_BADGE = {
   rejected: 'bg-red-50 text-red-700 ring-red-600/20',
 }
 
+function revokeObjectUrls() {
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') {
+    qrObjectUrl.value = ''
+    evidenceObjectUrls.value = {}
+    return
+  }
+  if (qrObjectUrl.value) {
+    URL.revokeObjectURL(qrObjectUrl.value)
+    qrObjectUrl.value = ''
+  }
+  for (const url of Object.values(evidenceObjectUrls.value)) {
+    if (url) URL.revokeObjectURL(url)
+  }
+  evidenceObjectUrls.value = {}
+}
+
+async function loadAssets(items, info) {
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return
+  const expectedUser = auth.user?.id ?? null
+
+  if (info?.has_qr_image && info?.qr_url) {
+    try {
+      const blob = await upgradeRequestsApi.fetchAsset(info.qr_url)
+      if ((auth.user?.id ?? null) !== expectedUser) return
+      if (qrObjectUrl.value) URL.revokeObjectURL(qrObjectUrl.value)
+      qrObjectUrl.value = URL.createObjectURL(blob)
+    } catch {
+      qrObjectUrl.value = ''
+    }
+  }
+
+  for (const req of items) {
+    if (!req?.has_evidence || !req?.evidence_url) continue
+    try {
+      const blob = await upgradeRequestsApi.fetchAsset(req.evidence_url)
+      if ((auth.user?.id ?? null) !== expectedUser) return
+      const prev = evidenceObjectUrls.value[req.id]
+      if (prev) URL.revokeObjectURL(prev)
+      evidenceObjectUrls.value = {
+        ...evidenceObjectUrls.value,
+        [req.id]: URL.createObjectURL(blob),
+      }
+    } catch {
+      /* preview unavailable */
+    }
+  }
+}
+
+async function downloadEvidence(req) {
+  if (!req?.evidence_url) return
+  try {
+    const blob = await upgradeRequestsApi.fetchAsset(req.evidence_url, { download: true })
+    saveBlob(blob, req.evidence_filename || 'payment-evidence')
+  } catch (e) {
+    submitError.value = e.message || 'Could not download screenshot.'
+  }
+}
+
 async function load() {
   loading.value = true
   loadError.value = ''
@@ -45,6 +106,7 @@ async function load() {
     const data = await upgradeRequestsApi.list()
     requests.value = Array.isArray(data?.items) ? data.items : []
     paymentInfo.value = data?.payment_info || null
+    void loadAssets(requests.value, paymentInfo.value)
   } catch (e) {
     loadError.value = e.message || 'Could not load upgrade request details.'
   } finally {
@@ -102,6 +164,7 @@ async function submit() {
     })
     if (data?.request) {
       requests.value = [data.request, ...requests.value]
+      void loadAssets([data.request], null)
     }
     utr.value = ''
     evidenceFile.value = null
@@ -114,7 +177,31 @@ async function submit() {
   }
 }
 
+function resetLocalState() {
+  revokeObjectUrls()
+  requests.value = []
+  paymentInfo.value = null
+  utr.value = ''
+  evidenceFile.value = null
+  if (fileInput.value) fileInput.value.value = ''
+  loadError.value = ''
+  submitError.value = ''
+  submitSuccess.value = ''
+  copied.value = false
+}
+
+watch(
+  () => auth.user?.id ?? null,
+  (nextId, prevId) => {
+    if (prevId !== undefined && nextId !== prevId) {
+      resetLocalState()
+      if (nextId) void load()
+    }
+  },
+)
+
 onMounted(load)
+onBeforeUnmount(revokeObjectUrls)
 </script>
 
 <template>
@@ -168,12 +255,12 @@ onMounted(load)
           </div>
 
           <div
-            v-if="paymentInfo.has_qr_image && paymentInfo.qr_url"
+            v-if="paymentInfo.has_qr_image && qrObjectUrl"
             class="flex flex-col items-center justify-center rounded-md border border-slate-200 bg-white p-2"
             data-testid="payment-qr"
           >
             <img
-              :src="paymentInfo.qr_url"
+              :src="qrObjectUrl"
               alt="UPI payment QR code"
               class="h-28 w-28 object-contain"
             />
@@ -276,16 +363,18 @@ onMounted(load)
             </p>
             <div class="flex flex-wrap items-start gap-3">
               <img
-                :src="req.evidence_url"
+                v-if="evidenceObjectUrls[req.id]"
+                :src="evidenceObjectUrls[req.id]"
                 alt="Submitted payment screenshot"
                 class="max-h-36 rounded border border-slate-200 bg-slate-50 object-contain"
               />
-              <a
-                :href="`${req.evidence_url}?download=1`"
+              <button
+                type="button"
                 class="link text-xs"
+                @click="downloadEvidence(req)"
               >
                 Download screenshot
-              </a>
+              </button>
             </div>
           </div>
         </div>

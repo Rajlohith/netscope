@@ -3,11 +3,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory } from 'vue-router'
 
 import { ApiError } from '@/api/errors'
-import { createAppRouter, redirectOnUnauthorized } from '@/router'
+import { createAppRouter, redirectOnSessionChanged, redirectOnUnauthorized } from '@/router'
 import { useAuthStore } from '@/stores/auth'
 
 vi.mock('@/api/auth', () => ({ authApi: { me: vi.fn(), login: vi.fn(), register: vi.fn(), logout: vi.fn() } }))
-vi.mock('@/api/client', () => ({ resetCsrfToken: vi.fn() }))
+vi.mock('@/api/client', () => ({
+  resetCsrfToken: vi.fn(),
+  setExpectedUserId: vi.fn(),
+  setSessionToken: vi.fn(),
+  clearSessionToken: vi.fn(),
+  getSessionToken: vi.fn(() => null),
+}))
 const { authApi } = await import('@/api/auth')
 
 const ID = '4318f5fd-f4e1-4d55-ac79-dd10306bf35a'
@@ -120,5 +126,24 @@ describe('session expiry', () => {
     redirectOnUnauthorized(router, useAuthStore())()
     await new Promise((r) => setTimeout(r))
     expect(router.currentRoute.value.fullPath).toBe('/login')
+  })
+
+  it('redirects with explicit reason when another tab switches or signs out the session', async () => {
+    signedIn()
+    const router = setup()
+    const auth = useAuthStore()
+    await router.push('/dashboard')
+
+    redirectOnSessionChanged(router, auth)('switched')
+    await new Promise((r) => setTimeout(r))
+    expect(router.currentRoute.value.name).toBe('login')
+    expect(router.currentRoute.value.query).toMatchObject({ next: '/dashboard', reason: 'session_changed' })
+
+    signedIn()
+    const router2 = setup()
+    await router2.push('/captures')
+    redirectOnSessionChanged(router2, useAuthStore())('signed_out')
+    await new Promise((r) => setTimeout(r))
+    expect(router2.currentRoute.value.query).toMatchObject({ next: '/captures', reason: 'signed_out' })
   })
 })

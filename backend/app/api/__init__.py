@@ -3,6 +3,23 @@
 from flask import Flask, jsonify
 
 API_PREFIX = "/api/v1"
+EXPECTED_USER_HEADER = "X-Expected-User"
+AUTH_MODE_HEADER = "X-Auth-Mode"
+CSRF_HEADER = "X-CSRFToken"
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_EXPECTED_USER_EXEMPT_PATHS = frozenset({
+    f"{API_PREFIX}/auth/login",
+    f"{API_PREFIX}/auth/register",
+    f"{API_PREFIX}/auth/logout",
+    f"{API_PREFIX}/auth/validate-email",
+    f"{API_PREFIX}/auth/me",
+    f"{API_PREFIX}/auth/csrf",
+})
+_TOKEN_LOGIN_EXEMPT_PATHS = frozenset({
+    f"{API_PREFIX}/auth/login",
+    f"{API_PREFIX}/auth/register",
+    f"{API_PREFIX}/auth/validate-email",
+})
 
 
 def api_error(code: int, message: str, name: str | None = None, **extra):
@@ -40,7 +57,63 @@ def register_api(app: Flask) -> None:
 
     from urllib.parse import urlencode
 
-    from flask import redirect, request
+    from flask import current_app, g, redirect, request
+    from flask_login import AnonymousUserMixin, current_user
+
+    from app.extensions import csrf
+    from app.services import session_service
+
+    @app.before_request
+    def authenticate_and_protect():
+        """Resolve per-tab Bearer auth (precedence over cookies), enforce CSRF, and verify identity."""
+        if not request.path.startswith(f"{API_PREFIX}/"):
+            return None
+
+        g.netscope_session = None
+        g.netscope_auth_mode = "cookie"
+        g.netscope_token_auth_failed = False
+
+        # 1. Per-tab Bearer session authentication takes absolute precedence over cookies.
+        if "Authorization" in request.headers:
+            g.netscope_auth_mode = "token"
+            raw_token = session_service.extract_bearer_token(request.headers.get("Authorization"))
+            session_row = session_service.resolve_session(raw_token)
+            if session_row is not None and session_row.user is not None:
+                g.netscope_session = session_row
+                g._login_user = session_row.user
+            else:
+                g.netscope_token_auth_failed = True
+                g._login_user = AnonymousUserMixin()
+                if request.path not in _TOKEN_LOGIN_EXEMPT_PATHS:
+                    return api_error(401, "Authentication required.")
+
+        # 2. Enforce CSRF protection for both auth modes (never disabled).
+        if request.method in _STATE_CHANGING_METHODS and current_app.config.get("WTF_CSRF_ENABLED", True):
+            if g.netscope_auth_mode == "token" and g.netscope_session is not None:
+                provided = request.headers.get(CSRF_HEADER) or request.form.get("csrf_token")
+                if not provided or not provided.strip():
+                    return api_error(400, "The CSRF token is missing.")
+                if not session_service.verify_session_csrf(g.netscope_session, provided):
+                    return api_error(400, "The CSRF token does not match.")
+            elif g.netscope_auth_mode == "cookie":
+                csrf.protect()
+
+        # 3. Defense-in-depth identity check when X-Expected-User is supplied.
+        if request.path in _EXPECTED_USER_EXEMPT_PATHS:
+            return None
+        expected = (request.headers.get(EXPECTED_USER_HEADER) or "").strip()
+        if not expected:
+            return None
+        if not current_user.is_authenticated:
+            return None
+        if expected != str(current_user.id):
+            return api_error(
+                409,
+                "Your session changed to a different account in another tab. "
+                "Please reload this page and try again.",
+                reason="session_user_changed",
+            )
+        return None
 
     @login_manager.unauthorized_handler
     def unauthorized():

@@ -1,21 +1,59 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '@/api/errors'
+import { useActivityStore } from '@/stores/activity'
+import { useAnalyticsStore } from '@/stores/analytics'
 import { useAuthStore } from '@/stores/auth'
+import { useCaptureDetailStore } from '@/stores/captureDetail'
 import { useCapturesStore } from '@/stores/captures'
 import { useDashboardStore } from '@/stores/dashboard'
 
 vi.mock('@/api/auth', () => ({ authApi: { me: vi.fn(), login: vi.fn(), register: vi.fn(), logout: vi.fn() } }))
-vi.mock('@/api/client', () => ({ resetCsrfToken: vi.fn() }))
+vi.mock('@/api/client', () => ({
+  resetCsrfToken: vi.fn(),
+  setExpectedUserId: vi.fn(),
+  setSessionToken: vi.fn(),
+  clearSessionToken: vi.fn(),
+  getSessionToken: vi.fn(() => null),
+}))
 const { authApi } = await import('@/api/auth')
-const { resetCsrfToken } = await import('@/api/client')
+const { clearSessionToken, resetCsrfToken, setExpectedUserId, setSessionToken } = await import('@/api/client')
 
-const alice = { id: '1', email: 'alice@example.com' }
+const alice = { id: 'user-a', email: 'alice@example.com' }
+const bob = { id: 'user-b', email: 'bob@example.com' }
+
+class MockBroadcastChannel {
+  static channels = new Map()
+  constructor(name) {
+    this.name = name
+    this.onmessage = null
+    if (!MockBroadcastChannel.channels.has(name)) MockBroadcastChannel.channels.set(name, new Set())
+    MockBroadcastChannel.channels.get(name).add(this)
+  }
+  postMessage(data) {
+    for (const peer of MockBroadcastChannel.channels.get(this.name) || []) {
+      if (peer !== this && typeof peer.onmessage === 'function') {
+        peer.onmessage({ data })
+      }
+    }
+  }
+  close() {
+    MockBroadcastChannel.channels.get(this.name)?.delete(this)
+  }
+}
 
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.clearAllMocks()
+  localStorage.clear()
+  sessionStorage.clear()
+  MockBroadcastChannel.channels.clear()
+})
+
+afterEach(() => {
+  useAuthStore().stopCrossTabSync()
+  vi.unstubAllGlobals()
 })
 
 describe('auth store', () => {
@@ -79,10 +117,97 @@ describe('auth store', () => {
     expect(resetCsrfToken).toHaveBeenCalled()
   })
 
-  it('never writes anything to browser storage', async () => {
-    authApi.login.mockResolvedValue({ user: alice })
-    await useAuthStore().login({ email: 'a', password: 'b' })
+  it('stores only opaque per-tab credentials in sessionStorage and never writes to localStorage', async () => {
+    authApi.login.mockResolvedValue({
+      user: alice,
+      session_token: 'opaque-token-a',
+      csrf_token: 'csrf-a',
+      expires_at: '2027-01-09T00:00:00+00:00',
+    })
+    await useAuthStore().login({ email: 'alice@example.com', password: 'secret' })
     expect(localStorage.length).toBe(0)
-    expect(sessionStorage.length).toBe(0)
+    const saved = JSON.parse(sessionStorage.getItem('netscope.tabSession'))
+    expect(saved).toEqual({
+      token: 'opaque-token-a',
+      csrfToken: 'csrf-a',
+      userId: 'user-a',
+      expiresAt: '2027-01-09T00:00:00+00:00',
+    })
+    expect(JSON.stringify(saved)).not.toContain('secret')
+    expect(JSON.stringify(saved)).not.toContain('alice@example.com')
+    expect(setSessionToken).toHaveBeenCalledWith('opaque-token-a', 'csrf-a', 'user-a')
+  })
+
+  it('hydrates this tab token from sessionStorage on refresh and verifies via /auth/me', async () => {
+    sessionStorage.setItem(
+      'netscope.tabSession',
+      JSON.stringify({ token: 'persisted-tok', csrfToken: 'persisted-csrf', userId: 'user-a', expiresAt: null }),
+    )
+    authApi.me.mockResolvedValue({ user: alice })
+
+    const auth = useAuthStore()
+    await auth.ensureLoaded()
+    expect(setSessionToken).toHaveBeenCalledWith('persisted-tok', 'persisted-csrf', 'user-a')
+    expect(auth.user).toEqual(alice)
+    expect(auth.isAuthenticated).toBe(true)
+  })
+
+  it('clears only this tab sessionStorage and stores on logout', async () => {
+    authApi.logout.mockResolvedValue({ status: 'logged_out' })
+    sessionStorage.setItem(
+      'netscope.tabSession',
+      JSON.stringify({ token: 'tok-a', csrfToken: 'csrf-a', userId: 'user-a', expiresAt: null }),
+    )
+    const auth = useAuthStore()
+    auth.user = alice
+    auth.status = 'authenticated'
+
+    await auth.signOut()
+    expect(sessionStorage.getItem('netscope.tabSession')).toBeNull()
+    expect(clearSessionToken).toHaveBeenCalled()
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('detects user ID mismatch on /auth/me and clears every user-specific store', async () => {
+    const auth = useAuthStore()
+    const onChanged = vi.fn()
+    auth.startCrossTabSync(onChanged)
+    auth.user = alice
+    auth.status = 'authenticated'
+
+    useActivityStore().items = [{ id: 'ev-1' }]
+    useAnalyticsStore().document = { kpis: {} }
+    useCapturesStore().items = [{ id: 'cap-1' }]
+    useDashboardStore().data = { totals: { captures: 1 } }
+    useCaptureDetailStore().capture = { id: 'cap-1' }
+
+    authApi.me.mockResolvedValue({ user: bob, resources: { plan: 'pro' } })
+    const accepted = await auth.refreshResources()
+
+    expect(accepted).toBe(false)
+    expect(auth.user).toBeNull()
+    expect(auth.resources).toBeNull()
+    expect(auth.status).toBe('anonymous')
+    expect(auth.sessionNotice).toMatch(/different account/i)
+    expect(useActivityStore().items).toEqual([])
+    expect(useAnalyticsStore().document).toBeNull()
+    expect(useCapturesStore().items).toEqual([])
+    expect(useDashboardStore().data).toBeNull()
+    expect(useCaptureDetailStore().capture).toBeNull()
+    expect(setExpectedUserId).toHaveBeenLastCalledWith(null)
+    expect(resetCsrfToken).toHaveBeenCalled()
+    expect(onChanged).toHaveBeenCalledWith('switched')
+  })
+
+  it('re-verifies this tab session when the tab regains focus', async () => {
+    const auth = useAuthStore()
+    const onChanged = vi.fn()
+    auth.startCrossTabSync(onChanged)
+    auth.user = alice
+    auth.status = 'authenticated'
+    authApi.me.mockRejectedValue(new ApiError({ message: 'revoked', status: 401 }))
+
+    window.dispatchEvent(new Event('focus'))
+    await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith('signed_out'))
   })
 })

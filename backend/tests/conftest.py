@@ -18,15 +18,23 @@ def app(tmp_path):
     rate_limiter.reset()
     app = create_app(Cfg)
 
-    @app.before_request
     def _isolate_login_cache():
         # The fixture keeps one app context open so tests can use db.session, and
         # Flask reuses it for every test-client request. That would share g (where
-        # Flask-Login caches the current user) between clients; production requests
-        # each get a fresh context, so reset it per request here.
+        # Flask-Login and per-tab auth cache request state) between clients; production
+        # requests each get a fresh context, so reset it before app hooks run.
         from flask import g
 
-        g.pop("_login_user", None)
+        for key in (
+            "_login_user",
+            "netscope_session",
+            "netscope_auth_mode",
+            "netscope_token_auth_failed",
+            "csrf_token",
+        ):
+            g.pop(key, None)
+
+    app.before_request_funcs.setdefault(None, []).insert(0, _isolate_login_cache)
 
     with app.app_context():
         db.create_all()

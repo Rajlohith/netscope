@@ -9,7 +9,10 @@ function adapter(config) {
   const call = {
     method: config.method,
     url: config.url,
+    auth: config.headers.get('Authorization'),
+    authMode: config.headers.get('X-Auth-Mode'),
     csrf: config.headers.get('X-CSRFToken'),
+    expectedUser: config.headers.get('X-Expected-User'),
     withCredentials: config.withCredentials,
     baseURL: config.baseURL,
   }
@@ -145,5 +148,183 @@ describe('centralised error handling', () => {
 
     await expect(apiClient.post('/auth/login', {}, { skipAuthRedirect: true })).rejects.toBeTruthy()
     expect(handler).toHaveBeenCalledTimes(1) // a wrong password is not an expired session
+  })
+})
+
+describe('cross-tab identity guard', () => {
+  it('attaches X-Expected-User to protected and polling requests, but exempts auth lifecycle routes', async () => {
+    const { apiClient, setExpectedUserId } = await loadClient()
+    setExpectedUserId('user-a')
+
+    await apiClient.get('/events')
+    await apiClient.post('/upgrade-requests', {})
+    await apiClient.get('/auth/me')
+    await apiClient.post('/auth/login', {})
+    await apiClient.post('/auth/register', {})
+    await apiClient.post('/auth/logout', {})
+
+    const byUrl = (url) => calls.find((c) => c.url === url)
+    expect(byUrl('/events').expectedUser).toBe('user-a')
+    expect(byUrl('/upgrade-requests').expectedUser).toBe('user-a')
+    expect(byUrl('/auth/me').expectedUser).toBeUndefined()
+    expect(byUrl('/auth/login').expectedUser).toBeUndefined()
+    expect(byUrl('/auth/register').expectedUser).toBeUndefined()
+    expect(byUrl('/auth/logout').expectedUser).toBeUndefined()
+  })
+
+  it('aborts CSRF retry and notifies session change when another tab switched users', async () => {
+    const { apiClient, setExpectedUserId, setSessionChangedHandler } = await loadClient()
+    const onChanged = vi.fn()
+    setSessionChangedHandler(onChanged)
+    setExpectedUserId('user-a')
+
+    let csrfFetches = 0
+    respond = (call) => {
+      if (call.url === '/auth/csrf') {
+        csrfFetches += 1
+        return {
+          data: {
+            csrf_token: `token-${csrfFetches}`,
+            user_id: csrfFetches === 1 ? 'user-a' : 'user-b',
+          },
+        }
+      }
+      return csrfError
+    }
+
+    await expect(apiClient.post('/upgrade-requests', { utr: 'TAB1' })).rejects.toMatchObject({
+      status: 409,
+      reason: 'session_user_changed',
+      isSessionUserChanged: true,
+    })
+    // Must NEVER replay Account A's mutation under Account B's session.
+    expect(calls.filter((c) => c.url === '/upgrade-requests')).toHaveLength(1)
+    expect(onChanged).toHaveBeenCalledTimes(1)
+    expect(onChanged.mock.calls[0][0]).toBe('switched')
+  })
+
+  it('aborts CSRF retry and reports 401 when another tab logged out', async () => {
+    const { apiClient, setExpectedUserId, setUnauthorizedHandler } = await loadClient()
+    const onUnauth = vi.fn()
+    setUnauthorizedHandler(onUnauth)
+    setExpectedUserId('user-a')
+
+    let csrfFetches = 0
+    respond = (call) => {
+      if (call.url === '/auth/csrf') {
+        csrfFetches += 1
+        return {
+          data: {
+            csrf_token: `token-${csrfFetches}`,
+            user_id: csrfFetches === 1 ? 'user-a' : null,
+          },
+        }
+      }
+      return csrfError
+    }
+
+    await expect(apiClient.post('/captures', {})).rejects.toMatchObject({
+      status: 401,
+      reason: 'session_ended',
+    })
+    expect(calls.filter((c) => c.url === '/captures')).toHaveLength(1)
+    expect(onUnauth).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries CSRF once when the refreshed token still belongs to the initiating user', async () => {
+    const { apiClient, setExpectedUserId } = await loadClient()
+    setExpectedUserId('user-a')
+
+    let csrfFetches = 0
+    respond = (call) => {
+      if (call.url === '/auth/csrf') {
+        csrfFetches += 1
+        return { data: { csrf_token: `token-${csrfFetches}`, user_id: 'user-a' } }
+      }
+      if (call.csrf === 'token-1') {
+        // Simulate local expectedUserId changing mid-flight; retry must still carry user-a.
+        setExpectedUserId('user-b')
+        return csrfError
+      }
+      return { data: { ok: true } }
+    }
+
+    const response = await apiClient.post('/captures', {})
+    expect(response.data).toEqual({ ok: true })
+    const attempts = calls.filter((c) => c.url === '/captures')
+    expect(attempts).toHaveLength(2)
+    expect(attempts.map((c) => c.expectedUser)).toEqual(['user-a', 'user-a'])
+  })
+
+  it('notifies sessionChangedHandler on 409 session_user_changed responses without retrying', async () => {
+    const { apiClient, setExpectedUserId, setSessionChangedHandler } = await loadClient()
+    const onChanged = vi.fn()
+    setSessionChangedHandler(onChanged)
+    setExpectedUserId('user-a')
+
+    respond = (call) =>
+      call.url === '/auth/csrf'
+        ? { data: { csrf_token: 't', user_id: 'user-a' } }
+        : {
+            status: 409,
+            data: {
+              error: {
+                code: 409,
+                name: 'Conflict',
+                message: 'Your session changed to a different account in another tab.',
+                reason: 'session_user_changed',
+              },
+            },
+          }
+
+    await expect(apiClient.post('/captures', {})).rejects.toMatchObject({
+      status: 409,
+      reason: 'session_user_changed',
+      isSessionUserChanged: true,
+    })
+    expect(calls.filter((c) => c.url === '/captures')).toHaveLength(1)
+    expect(onChanged).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('per-tab bearer authentication', () => {
+  it('attaches Bearer token to protected requests and omits it on login/register', async () => {
+    const { apiClient, setSessionToken } = await loadClient()
+    setSessionToken('tab-token-alice', 'tab-csrf-alice', 'user-a')
+
+    await apiClient.get('/auth/me')
+    await apiClient.post('/captures', {})
+    await apiClient.post('/auth/login', {})
+    await apiClient.post('/auth/register', {})
+
+    const byUrl = (url) => calls.find((c) => c.url === url)
+    expect(byUrl('/auth/me').auth).toBe('Bearer tab-token-alice')
+    expect(byUrl('/captures').auth).toBe('Bearer tab-token-alice')
+    expect(byUrl('/captures').csrf).toBe('tab-csrf-alice')
+    expect(byUrl('/auth/login').auth).toBeUndefined()
+    expect(byUrl('/auth/login').authMode).toBe('token')
+    expect(byUrl('/auth/register').auth).toBeUndefined()
+    expect(byUrl('/auth/register').authMode).toBe('token')
+    // Anonymous login/register must fetch an anonymous cookie CSRF token, never use tab-csrf-alice.
+    expect(byUrl('/auth/login').csrf).toBe('token-1')
+  })
+
+  it('keeps the initiating tab token during CSRF refresh and notifies 401 when revoked', async () => {
+    const { apiClient, setSessionToken, setUnauthorizedHandler } = await loadClient()
+    const onUnauth = vi.fn()
+    setUnauthorizedHandler(onUnauth)
+    setSessionToken('tab-token-revoked', 'stale-csrf', 'user-a')
+
+    respond = (call) => {
+      if (call.url === '/auth/csrf') {
+        expect(call.auth).toBe('Bearer tab-token-revoked')
+        return { status: 401, data: { error: { code: 401, message: 'Authentication required.' } } }
+      }
+      return csrfError
+    }
+
+    await expect(apiClient.post('/upgrade-requests', {})).rejects.toMatchObject({ status: 401 })
+    expect(calls.filter((c) => c.url === '/upgrade-requests')).toHaveLength(1)
+    expect(onUnauth).toHaveBeenCalledTimes(1)
   })
 })

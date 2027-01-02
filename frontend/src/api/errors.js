@@ -75,6 +75,11 @@ export class ApiError extends Error {
   get isCsrfFailure() {
     return this.status === 400 && /csrf/i.test(this.message)
   }
+
+  /** Backend rejected the request because another tab switched the session to a different user. */
+  get isSessionUserChanged() {
+    return this.status === 409 && this.reason === 'session_user_changed'
+  }
 }
 
 /** Convert anything thrown by Axios (or by our interceptors) into an ApiError. */

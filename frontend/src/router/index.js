@@ -160,3 +160,18 @@ export function redirectOnUnauthorized(router, auth) {
     }
   }
 }
+
+/**
+ * What to do when another tab switches or ends the active session: clear local user state and
+ * navigate to sign-in with an explicit reason banner.
+ */
+export function redirectOnSessionChanged(router, auth) {
+  return (reason = 'switched') => {
+    auth.clear()
+    const queryReason = reason === 'signed_out' ? 'signed_out' : 'session_changed'
+    const route = router.currentRoute.value
+    if (route.matched.some((r) => r.meta.requiresAuth)) {
+      router.replace({ name: 'login', query: { next: route.fullPath, reason: queryReason } })
+    }
+  }
+}

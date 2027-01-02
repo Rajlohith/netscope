@@ -16,7 +16,13 @@ vi.mock('@/api/auth', () => ({
     logout: vi.fn(),
   },
 }))
-vi.mock('@/api/client', () => ({ resetCsrfToken: vi.fn() }))
+vi.mock('@/api/client', () => ({
+  resetCsrfToken: vi.fn(),
+  setExpectedUserId: vi.fn(),
+  setSessionToken: vi.fn(),
+  clearSessionToken: vi.fn(),
+  getSessionToken: vi.fn(() => null),
+}))
 const { authApi } = await import('@/api/auth')
 
 const STRONG_PW = 'Tr0ub4dor&Horse!'
@@ -93,6 +99,14 @@ describe('LoginView', () => {
     expect(wrapper.get('[data-alert="info"]').text()).toContain('session has expired')
     await fillLogin(wrapper, 'a@example.com', 'x')
     expect(wrapper.find('[data-alert="info"]').exists()).toBe(false)
+  })
+
+  it('explains when another tab switched accounts or signed out', async () => {
+    const switched = await mountAt(LoginView, '/login?reason=session_changed')
+    expect(switched.wrapper.get('[data-testid="session-changed-banner"]').text()).toContain('different account')
+
+    const signedOut = await mountAt(LoginView, '/login?reason=signed_out')
+    expect(signedOut.wrapper.get('[data-testid="signed-out-banner"]').text()).toContain('signed out in another tab')
   })
 
   it('disables the button while signing in, so it cannot be double-submitted', async () => {

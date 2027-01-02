@@ -90,6 +90,13 @@ class Config:
 
     # CSRF tokens are tied to the session, so they do not expire on their own.
     WTF_CSRF_TIME_LIMIT = None
+    # CSRF is enforced explicitly in app.api so per-tab Bearer sessions validate against their
+    # own server-side CSRF token while cookie/anonymous requests still run csrf.protect().
+    WTF_CSRF_CHECK_DEFAULT = False
+
+    # Server-managed per-tab session lifetimes (stored hashed in PostgreSQL).
+    TAB_SESSION_LIFETIME_SECONDS = _int_env("NETSCOPE_SESSION_LIFETIME_SECONDS", 7 * 24 * 3600)
+    TAB_SESSION_IDLE_TIMEOUT_SECONDS = _int_env("NETSCOPE_SESSION_IDLE_TIMEOUT_SECONDS", 24 * 3600)
 
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"

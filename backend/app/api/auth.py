@@ -1,9 +1,10 @@
-from flask import Blueprint, current_app, jsonify, request, session
+from flask import Blueprint, current_app, g, jsonify, request, session
 from flask_login import current_user, login_required, login_user, logout_user
 from flask_wtf.csrf import generate_csrf
 
-from app.api import api_error
-from app.services import activity_service, auth_service, k8s_worker_manager
+from app.api import AUTH_MODE_HEADER, api_error
+from app.orm.user import iso_utc
+from app.services import activity_service, auth_service, k8s_worker_manager, session_service
 from app.services.auth_service import (
     DnsTemporaryFailureError,
     DuplicateUserError,
@@ -56,10 +57,51 @@ def _check_rate_limit(scope: str, *, email: str | None = None, limit_ip: int, li
     return None
 
 
+def _is_token_mode_request() -> bool:
+    return (request.headers.get(AUTH_MODE_HEADER) or "").strip().lower() == "token"
+
+
+def _issue_auth_response(user, *, status_code: int = 200):
+    """Issue a server-managed per-tab session without overwriting cookies in token mode."""
+    token_mode = _is_token_mode_request()
+    if not token_mode:
+        session.clear()  # drop any pre-login cookie session state (session-fixation protection)
+        login_user(user)
+
+    session_row, raw_token = session_service.create_session(
+        user,
+        user_agent=request.user_agent.string if request.user_agent else None,
+    )
+    payload = {
+        "user": user.to_dict(),
+        "session_token": raw_token,
+        "csrf_token": session_row.csrf_token,
+        "expires_at": iso_utc(session_row.expires_at),
+        "auth_mode": "token" if token_mode else "cookie",
+    }
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status_code
+
+
 @bp.get("/csrf")
 def csrf_token():
-    """Token that session-authenticated clients send as the X-CSRFToken header."""
-    return jsonify({"csrf_token": generate_csrf()})
+    """Token that clients send as the X-CSRFToken header (per-session in token mode)."""
+    active_session = getattr(g, "netscope_session", None)
+    if active_session is not None:
+        response = jsonify({
+            "csrf_token": active_session.csrf_token,
+            "user_id": str(active_session.user_id),
+            "auth_mode": "token",
+        })
+    else:
+        response = jsonify({
+            "csrf_token": generate_csrf(),
+            "user_id": str(current_user.id) if current_user.is_authenticated else None,
+            "auth_mode": "cookie",
+        })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.post("/validate-email")
@@ -129,8 +171,6 @@ def register():
     except DuplicateUserError:
         return api_error(409, "An account with this email already exists.")
 
-    session.clear()
-    login_user(user)
     activity_service.record_event(
         user.id,
         "auth.register",
@@ -139,7 +179,7 @@ def register():
         details={"plan": user.plan.value},
     )
     k8s_worker_manager.ensure_user_worker(user)
-    return jsonify({"user": user.to_dict()}), 201
+    return _issue_auth_response(user, status_code=201)
 
 
 @bp.post("/login")
@@ -163,8 +203,6 @@ def login():
     user = auth_service.authenticate(email, password)
     if user is None:
         return api_error(401, "Invalid email or password.")
-    session.clear()  # drop any pre-login session state
-    login_user(user)
     activity_service.record_event(
         user.id,
         "auth.login",
@@ -173,11 +211,17 @@ def login():
         details={"plan": user.plan.value},
     )
     k8s_worker_manager.ensure_user_worker(user)
-    return jsonify({"user": user.to_dict()})
+    return _issue_auth_response(user, status_code=200)
 
 
 @bp.post("/logout")
 def logout():
+    if getattr(g, "netscope_auth_mode", "cookie") == "token":
+        active_session = getattr(g, "netscope_session", None)
+        if active_session is not None:
+            session_service.revoke_session(active_session)
+        return jsonify({"status": "logged_out"})
+
     logout_user()
     session.clear()
     return jsonify({"status": "logged_out"})
@@ -188,7 +232,10 @@ def logout():
 def me():
     resources = get_user_resource_summary(current_user)
     resources["worker"] = k8s_worker_manager.get_worker_status(current_user, refresh=True)
-    return jsonify({
+    response = jsonify({
         "user": current_user.to_dict(),
         "resources": resources,
+        "auth_mode": getattr(g, "netscope_auth_mode", "cookie"),
     })
+    response.headers["Cache-Control"] = "no-store"
+    return response
